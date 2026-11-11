@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ani-watchlist"
-version = "0.1.10"
+version = "1.0.0"
 description = "Local ani-cli watchlist, tracker, and desktop GUI"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ authors = [{name = "ani-watchlist contributors"}]
 dependencies = ["Pillow>=10", "cryptography>=42", "curl_cffi>=0.15", "google-auth-oauthlib>=1.2"]
 keywords = ["ani-cli", "anime", "watchlist", "sqlite", "tkinter"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: X11 Applications",
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
@@ -27,7 +27,6 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-gui = []
 test = ["pytest>=8"]
 
 [project.urls]

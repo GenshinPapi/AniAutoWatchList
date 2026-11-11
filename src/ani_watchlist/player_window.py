@@ -129,7 +129,6 @@ class PlayerSession:
     controller: MpvIpcController
     process: Any = None
     player_started: bool = False
-    stop_requested: bool = False
     ended: bool = False
     last_status: str | None = None
     provider: str | None = None
@@ -410,7 +409,6 @@ class EpisodePlayer:
         self.closed = True
         session, self.session = self.session, None
         if session is not None:
-            session.stop_requested = True
             self._stop_process(session)
         try:
             self.window.destroy()
@@ -472,7 +470,6 @@ class EpisodePlayer:
                 session.stop_polling.set()
             then()
             return
-        session.stop_requested = True
 
         def worker() -> None:
             self._stop_process(session)

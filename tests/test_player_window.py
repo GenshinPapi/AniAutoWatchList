@@ -8,8 +8,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from ani_watchlist import player_window
 from ani_watchlist.player_window import (
     EpisodePlayer,

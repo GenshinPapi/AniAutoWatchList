@@ -147,10 +147,13 @@ ANI_WATCH_DISABLE=1 ani-cli
 Database: ~/.local/share/ani-watchlist/watchlist.sqlite3
 Config:   ~/.config/ani-watchlist/config.toml
 Covers:   ~/.cache/ani-watchlist/covers/
+Thumbnails: ~/.cache/ani-watchlist/thumbnails/
 Logs:     ~/.local/state/ani-watchlist/logs/
 Auto JSON backup: <AniAutoWatchList checkout>/jsonbackup.json
 Auto XML backup:  <AniAutoWatchList checkout>/xmlbackup.xml
 ```
+
+The thumbnails are card-sized copies of the covers, kept so the GUI scales each cover once instead of on every launch. They are rebuilt on demand, so the folder is safe to delete.
 
 Every normal GUI exit atomically creates or replaces each automatic backup file, including an automatic close from the **Still watching?** idle prompt. The JSON file is the full-fidelity AniAutoWatchList recovery backup. The XML file uses the existing MAL-style portable export and includes every local title without delaying shutdown for network ID lookups. Use the manual XML export with refreshed MAL IDs when preparing a file specifically for MAL import. These generated files are ignored by Git so personal watch history is not committed accidentally.
 

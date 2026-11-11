@@ -25,13 +25,6 @@ def test_version_from_github_contents_payload() -> None:
     assert updater.version_from_content_payload(payload) == "1.2.4"
 
 
-def test_ani_cli_version_from_github_contents_payload() -> None:
-    source = b'#!/bin/sh\nversion_number="4.14.1"\n'
-    payload = {"encoding": "base64", "content": base64.b64encode(source).decode("ascii")}
-
-    assert updater.ani_cli_version_from_content_payload(payload) == "4.14.1"
-
-
 def test_ani_cli_values_from_github_contents_payload() -> None:
     source = b'#!/bin/sh\nversion_number="4.14.2"\nani_watch_upstream_commit="def4567"\n'
     payload = {"encoding": "base64", "content": base64.b64encode(source).decode("ascii")}

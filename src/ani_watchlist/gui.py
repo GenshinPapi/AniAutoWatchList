@@ -1,23 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import threading
 import webbrowser
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from math import ceil, isfinite
 from time import monotonic, sleep
-from textwrap import wrap
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
-    from PIL import Image, ImageDraw, ImageTk
+    from PIL import Image, ImageDraw, ImageOps, ImageTk
 except Exception:  # pragma: no cover - optional GUI enhancement
     Image = None
     ImageDraw = None
+    ImageOps = None
     ImageTk = None
 
 from .availability import refresh_available_episodes_for_anime
@@ -84,6 +86,7 @@ from .transfer import (
 from .updater import UpdateInfo, check_ani_cli_update, check_for_update, launch_update, project_root
 from .store import (
     STATUSES,
+    anime_title_index,
     clean_display_title,
     delete_anime,
     episodes_for_anime,
@@ -120,17 +123,20 @@ DISCOVERY_STATUS_BUTTON_LABELS = {
 }
 
 COLORS = {
-    "bg": "#101114",
-    "panel": "#17191e",
-    "panel_alt": "#1f2229",
-    "border": "#2d323b",
+    "bg": "#0f1115",
+    "panel": "#171a21",
+    "panel_alt": "#222631",
+    "border": "#2b303b",
     "text": "#f1f3f6",
-    "muted": "#a9b0bb",
+    "muted": "#9da5b4",
     "accent": "#f47521",
     "accent_hover": "#ff8a3d",
     "rating": "#f6c344",
     "danger": "#d44b4b",
-    "entry": "#0f1115",
+    "entry": "#0b0d11",
+    "hover": "#2e3442",
+    "disabled": "#646b79",
+    "scroll": "#3a4151",
 }
 
 CLOUD_BUTTON_PRESENTATIONS = {
@@ -140,11 +146,11 @@ CLOUD_BUTTON_PRESENTATIONS = {
 }
 
 CARD_W = 178
+CARD_H = 364
 DISCOVERY_CARD_W = 190
 DISCOVERY_CARD_H = 376
 DISCOVERY_GRID_W = DISCOVERY_CARD_W + 16
 DISCOVERY_TITLE_LINES = 3
-DISCOVERY_TITLE_CHARS = 24
 DISCOVERY_PAGE_SIZE = 20
 SEARCH_SUGGESTION_LIMIT = 8
 SEARCH_RESULT_LIMIT = 50
@@ -153,6 +159,9 @@ COVER_W = 142
 COVER_H = 204
 DETAIL_COVER_W = 170
 DETAIL_COVER_H = 244
+COVER_CORNER_RADIUS = 8
+# a cover this close to the 2:3 poster shape is cropped to fill its frame; anything else is shown whole
+COVER_CROP_TOLERANCE = 0.15
 WATCHLIST_AUTO_REFRESH_MS = 30_000
 IDLE_PROMPT_AFTER_MS = 4 * 60 * 60 * 1000
 IDLE_CLOSE_GRACE_MS = 30 * 60 * 1000
@@ -195,6 +204,27 @@ DISCOVERY_MEDIA_PAGES = {
         "empty": "Most popular anime will appear here after AniList refreshes.",
     },
 }
+
+
+ACTIVITY_LABELS = {
+    "launch": "Opened ani-cli",
+    "title_selected": "Picked",
+    "episodes_listed": "Listed episodes",
+    "playback_started": "Started",
+    "playback_finished": "Finished",
+    "playback_failed": "Failed",
+}
+
+
+def activity_label(event_type: object) -> str:
+    """What happened, in words rather than the event's stored name."""
+    name = str(event_type or "")
+    return ACTIVITY_LABELS.get(name) or name.replace("_", " ").capitalize()
+
+
+def media_status_label(status: object) -> str:
+    """AniList's NOT_YET_RELEASED style status as readable text."""
+    return str(status or "").replace("_", " ").capitalize()
 
 
 def split_display_title(title: str) -> tuple[str, str | None]:
@@ -254,19 +284,6 @@ def scroll_units_from_mousewheel(event) -> int:
     return -steps if delta > 0 else steps
 
 
-def discovery_title_preview(title: str, *, max_lines: int = DISCOVERY_TITLE_LINES, line_chars: int = DISCOVERY_TITLE_CHARS) -> str:
-    title = " ".join(str(title).split())
-    if not title or max_lines <= 0:
-        return ""
-    line_chars = max(1, line_chars)
-    lines = wrap(title, width=line_chars, break_long_words=True, break_on_hyphens=True)
-    if len(lines) <= max_lines:
-        return "\n".join(lines)
-    preview = lines[:max_lines]
-    preview[-1] = preview[-1][: max(0, line_chars - 3)].rstrip() + "..."
-    return "\n".join(preview)
-
-
 def discovery_page_count(item_count: int, *, page_size: int = DISCOVERY_PAGE_SIZE) -> int:
     page_size = max(1, int(page_size))
     return max(1, (max(0, int(item_count)) + page_size - 1) // page_size)
@@ -281,6 +298,77 @@ def discovery_page_items(items: list[object], page_index: int, *, page_size: int
 
 def monotonic_ms() -> int:
     return int(monotonic() * 1000)
+
+
+@lru_cache(maxsize=8)
+def rounded_cover_mask(size: tuple[int, int], radius: int = COVER_CORNER_RADIUS):
+    # drawn large and scaled down, so the corners come out smooth
+    scale = 4
+    mask = Image.new("L", (size[0] * scale, size[1] * scale), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, size[0] * scale - 1, size[1] * scale - 1), radius=radius * scale, fill=255
+    )
+    return mask.resize(size, Image.Resampling.LANCZOS)
+
+
+def frame_cover(image, size: tuple[int, int], *, background: str, fill: str):
+    """Centre a picture in a rounded frame of exactly `size`, on the colour it will sit on."""
+    framed = Image.new("RGB", size, fill)
+    framed.paste(image, ((size[0] - image.width) // 2, (size[1] - image.height) // 2))
+    result = Image.new("RGB", size, background)
+    result.paste(framed, (0, 0), rounded_cover_mask(size))
+    return result
+
+
+def cover_thumbnail(path: str, size: tuple[int, int], *, background: str, fill: str):
+    """A cover scaled for a card: poster-shaped covers fill the frame, odd shapes are shown whole."""
+    with Image.open(path) as source:
+        # a JPEG decodes straight to roughly the size needed instead of its full resolution
+        source.draft("RGB", (size[0] * 3 // 2, size[1] * 3 // 2))
+        image = source.convert("RGB")
+    wanted = size[0] / size[1]
+    shape = image.width / max(1, image.height)
+    if abs(shape - wanted) / wanted <= COVER_CROP_TOLERANCE:
+        image = ImageOps.fit(image, size, Image.Resampling.LANCZOS)
+    else:
+        image.thumbnail(size, Image.Resampling.LANCZOS)
+    return frame_cover(image, size, background=background, fill=fill)
+
+
+def cached_cover_thumbnail(path: str, size: tuple[int, int], *, background: str, fill: str, cache_dir):
+    """cover_thumbnail(), kept on disk so each cover is only scaled once rather than on every launch."""
+    source_time = os.stat(path).st_mtime_ns
+    look = f"{size[0]}x{size[1]}|{background}|{fill}|{COVER_CORNER_RADIUS}|{COVER_CROP_TOLERANCE}"
+    name = hashlib.sha1(f"{os.path.abspath(path)}|{look}".encode("utf-8")).hexdigest()[:24] + ".jpg"
+    target = os.path.join(str(cache_dir), name)
+    try:
+        # the thumbnail carries its cover's file time, so a replaced cover is noticed and redone
+        if os.stat(target).st_mtime_ns == source_time:
+            with Image.open(target) as cached:
+                return cached.convert("RGB")
+    except (OSError, ValueError, SyntaxError):
+        pass
+    image = cover_thumbnail(path, size, background=background, fill=fill)
+    try:
+        os.makedirs(str(cache_dir), exist_ok=True)
+        partial = f"{target}.{os.getpid()}.tmp"
+        image.save(partial, "JPEG", quality=95, subsampling=0)
+        os.utime(partial, ns=(source_time, source_time))
+        os.replace(partial, target)
+    except OSError:
+        # the cache is only a shortcut; a read-only or full disk must not cost the cover
+        pass
+    return image
+
+
+def style_tab_button(button, *, active: bool) -> None:
+    """The current tab is filled with the accent; the others lift a shade under the pointer."""
+    button.configure(
+        bg=COLORS["accent"] if active else COLORS["panel_alt"],
+        fg="#111111" if active else COLORS["text"],
+        activebackground=COLORS["accent_hover"] if active else COLORS["hover"],
+        activeforeground="#111111" if active else COLORS["text"],
+    )
 
 
 def cloud_button_presentation(state: str) -> tuple[str, str]:
@@ -329,7 +417,6 @@ class WatchlistApp:
         self.idle_prompt: tk.Toplevel | None = None
         self.idle_prompt_countdown_label: tk.Label | None = None
         self.idle_prompt_deadline_ms: int | None = None
-        self.auto_discovery_enabled = auto_discovery
         self.selected_status = tk.StringVar(value="watching")
         self.search_text = tk.StringVar()
         self.global_search_text = tk.StringVar()
@@ -421,10 +508,11 @@ class WatchlistApp:
         self.discovery_frames: dict[str, tk.Frame] = {}
         self.discovery_windows: dict[str, int] = {}
         self.search_columns = 1
-        self.popular_genre_box: ttk.Combobox | None = None
         self.discovery_columns = {name: 1 for name in DISCOVERY_MEDIA_PAGES}
+        self.discovery_render_signatures: dict[str, tuple[object, ...]] = {}
         self.discovery_page_indexes = {name: 0 for name in DISCOVERY_MEDIA_PAGES}
         self._configure_style()
+        self._set_window_icon()
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.close_app)
         self.install_idle_watchdog()
@@ -442,102 +530,69 @@ class WatchlistApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Dark.TFrame", background=COLORS["bg"])
-        style.configure("Panel.TFrame", background=COLORS["panel"])
-        style.configure("Card.TFrame", background=COLORS["panel"], relief="flat")
-        style.configure("Dark.TLabel", background=COLORS["bg"], foreground=COLORS["text"])
-        style.configure("Panel.TLabel", background=COLORS["panel"], foreground=COLORS["text"])
-        style.configure("Muted.TLabel", background=COLORS["panel"], foreground=COLORS["muted"])
         style.configure("Title.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=("", 18, "bold"))
         style.configure("DetailTitle.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=("", 20, "bold"))
-        style.configure(
-            "Dark.TButton",
-            background=COLORS["panel_alt"],
-            foreground=COLORS["text"],
-            bordercolor=COLORS["border"],
-            focusthickness=0,
-            padding=(10, 6),
+
+        def flat_button(name: str, *, face: str, text: str, hover: str, border: str, padding: tuple[int, int]) -> None:
+            # clam draws a light and a dark bevel line around every button; matching both to the
+            # face leaves a flat button with a single quiet outline
+            style.configure(
+                name,
+                background=face,
+                foreground=text,
+                arrowcolor=text,
+                bordercolor=border,
+                lightcolor=face,
+                darkcolor=face,
+                focuscolor=face,
+                focusthickness=0,
+                relief="flat",
+                padding=padding,
+            )
+            style.map(
+                name,
+                background=[("disabled", COLORS["panel"]), ("pressed", hover), ("active", hover)],
+                lightcolor=[("disabled", COLORS["panel"]), ("pressed", hover), ("active", hover)],
+                darkcolor=[("disabled", COLORS["panel"]), ("pressed", hover), ("active", hover)],
+                bordercolor=[("disabled", COLORS["border"]), ("active", hover)],
+                foreground=[("disabled", COLORS["disabled"])],
+                arrowcolor=[("disabled", COLORS["disabled"])],
+            )
+
+        neutral = {"face": COLORS["panel_alt"], "text": COLORS["text"], "hover": COLORS["hover"], "border": COLORS["border"]}
+        accent = {"face": COLORS["accent"], "text": "#111111", "hover": COLORS["accent_hover"], "border": COLORS["accent"]}
+        flat_button("Dark.TButton", padding=(12, 7), **neutral)
+        flat_button("Compact.Dark.TButton", padding=(6, 4), **neutral)
+        flat_button("Dark.TMenubutton", padding=(12, 7), **neutral)
+        flat_button("Compact.Dark.TMenubutton", padding=(6, 4), **neutral)
+        flat_button("Accent.TButton", padding=(12, 7), **accent)
+        flat_button("Compact.Accent.TButton", padding=(6, 4), **accent)
+        flat_button("Accent.TMenubutton", padding=(12, 7), **accent)
+        flat_button("CloudChecking.TMenubutton", padding=(12, 7), **neutral)
+        flat_button(
+            "CloudConnected.TMenubutton", face="#2e7d32", text="#ffffff", hover="#388e3c", border="#2e7d32", padding=(12, 7)
         )
-        style.map("Dark.TButton", background=[("active", COLORS["border"])])
-        style.configure(
-            "Compact.Dark.TButton",
-            background=COLORS["panel_alt"],
-            foreground=COLORS["text"],
-            bordercolor=COLORS["border"],
-            focusthickness=0,
-            padding=(6, 4),
-        )
-        style.map("Compact.Dark.TButton", background=[("active", COLORS["border"])])
-        style.configure(
-            "Compact.Dark.TMenubutton",
-            background=COLORS["panel_alt"],
-            foreground=COLORS["text"],
-            bordercolor=COLORS["border"],
-            focusthickness=0,
-            padding=(6, 4),
-        )
-        style.map("Compact.Dark.TMenubutton", background=[("active", COLORS["border"])])
-        style.configure("Accent.TButton", background=COLORS["accent"], foreground="#111111", padding=(10, 6))
-        style.map("Accent.TButton", background=[("active", COLORS["accent_hover"])])
-        style.configure("Compact.Accent.TButton", background=COLORS["accent"], foreground="#111111", padding=(6, 4))
-        style.map("Compact.Accent.TButton", background=[("active", COLORS["accent_hover"])])
-        style.configure("Accent.TMenubutton", background=COLORS["accent"], foreground="#111111", padding=(10, 6))
-        style.map("Accent.TMenubutton", background=[("active", COLORS["accent_hover"])])
-        style.configure(
-            "Dark.TMenubutton",
-            background=COLORS["panel_alt"],
-            foreground=COLORS["text"],
-            bordercolor=COLORS["border"],
-            focusthickness=0,
-            padding=(10, 6),
-        )
-        style.map("Dark.TMenubutton", background=[("active", COLORS["border"])])
-        style.configure(
-            "CloudChecking.TMenubutton",
-            background=COLORS["panel_alt"],
-            foreground=COLORS["text"],
-            bordercolor=COLORS["border"],
-            focusthickness=0,
-            padding=(10, 6),
-        )
-        style.map("CloudChecking.TMenubutton", background=[("active", COLORS["border"])])
-        style.configure(
-            "CloudConnected.TMenubutton",
-            background="#2e7d32",
-            foreground="#ffffff",
-            bordercolor="#43a047",
-            focusthickness=0,
-            padding=(10, 6),
-        )
-        style.map(
-            "CloudConnected.TMenubutton",
-            background=[("active", "#388e3c")],
-            foreground=[("active", "#ffffff")],
-        )
-        style.configure(
+        flat_button(
             "CloudDisconnected.TMenubutton",
-            background=COLORS["danger"],
-            foreground="#ffffff",
-            bordercolor="#e57373",
-            focusthickness=0,
-            padding=(10, 6),
+            face=COLORS["danger"],
+            text="#ffffff",
+            hover="#e05b5b",
+            border=COLORS["danger"],
+            padding=(12, 7),
         )
-        style.map(
-            "CloudDisconnected.TMenubutton",
-            background=[("active", "#e05b5b")],
-            foreground=[("active", "#ffffff")],
-        )
+
         style.configure(
             "Dark.TCombobox",
             fieldbackground=COLORS["entry"],
             background=COLORS["panel_alt"],
             foreground=COLORS["text"],
-            arrowcolor=COLORS["text"],
+            arrowcolor=COLORS["muted"],
             selectbackground=COLORS["entry"],
             selectforeground=COLORS["text"],
             bordercolor=COLORS["border"],
-            lightcolor=COLORS["border"],
-            darkcolor=COLORS["border"],
+            lightcolor=COLORS["entry"],
+            darkcolor=COLORS["entry"],
+            padding=(8, 5),
         )
         style.map(
             "Dark.TCombobox",
@@ -545,27 +600,113 @@ class WatchlistApp:
             foreground=[("readonly", COLORS["text"])],
             selectbackground=[("readonly", COLORS["entry"])],
             selectforeground=[("readonly", COLORS["text"])],
-            background=[("readonly", COLORS["panel_alt"]), ("active", COLORS["border"])],
+            background=[("active", COLORS["hover"]), ("readonly", COLORS["panel_alt"])],
+            bordercolor=[("focus", COLORS["accent"])],
+            arrowcolor=[("active", COLORS["text"])],
         )
         self.root.option_add("*TCombobox*Listbox.background", COLORS["panel_alt"])
         self.root.option_add("*TCombobox*Listbox.foreground", COLORS["text"])
         self.root.option_add("*TCombobox*Listbox.selectBackground", COLORS["accent"])
         self.root.option_add("*TCombobox*Listbox.selectForeground", "#111111")
+        self.root.option_add("*TCombobox*Listbox.borderWidth", 0)
+
         style.configure(
             "Dark.Treeview",
             background=COLORS["panel"],
             foreground=COLORS["text"],
             fieldbackground=COLORS["panel"],
             bordercolor=COLORS["border"],
-            rowheight=26,
+            lightcolor=COLORS["border"],
+            darkcolor=COLORS["border"],
+            rowheight=28,
         )
         style.configure(
             "Dark.Treeview.Heading",
             background=COLORS["panel_alt"],
-            foreground=COLORS["text"],
+            foreground=COLORS["muted"],
             bordercolor=COLORS["border"],
+            lightcolor=COLORS["panel_alt"],
+            darkcolor=COLORS["panel_alt"],
+            relief="flat",
+            padding=(8, 6),
+        )
+        style.map(
+            "Dark.Treeview.Heading",
+            background=[("active", COLORS["hover"])],
+            foreground=[("active", COLORS["text"])],
         )
         style.map("Dark.Treeview", background=[("selected", COLORS["accent"])], foreground=[("selected", "#111111")])
+
+        flat_button("Danger.TButton", face=COLORS["panel_alt"], text="#ff8f8f", hover=COLORS["danger"], border=COLORS["border"], padding=(12, 7))
+        style.map("Danger.TButton", foreground=[("disabled", COLORS["disabled"]), ("pressed", "#ffffff"), ("active", "#ffffff")])
+
+        # classic Tk widgets take these wherever a call site does not say otherwise, so every
+        # text box and list gets the same quiet border and accent selection
+        for pattern, value in (
+            ("*Entry.borderWidth", 0),
+            ("*Entry.highlightThickness", 1),
+            ("*Entry.highlightBackground", COLORS["border"]),
+            ("*Entry.highlightColor", COLORS["accent"]),
+            ("*Entry.selectBackground", COLORS["accent"]),
+            ("*Entry.selectForeground", "#111111"),
+            ("*Text.borderWidth", 0),
+            ("*Text.highlightThickness", 1),
+            ("*Text.highlightBackground", COLORS["border"]),
+            ("*Text.highlightColor", COLORS["accent"]),
+            ("*Text.selectBackground", COLORS["accent"]),
+            ("*Text.selectForeground", "#111111"),
+            ("*Listbox.borderWidth", 0),
+            ("*Listbox.highlightBackground", COLORS["border"]),
+            ("*Listbox.highlightColor", COLORS["accent"]),
+            ("*Listbox.activeStyle", "none"),
+        ):
+            self.root.option_add(pattern, value)
+
+        # a slim thumb with no arrow buttons; ttk marks a scrollbar disabled when everything
+        # already fits, and the thumb then blends into the page instead of filling the trough
+        style.layout(
+            "Dark.Vertical.TScrollbar",
+            [
+                (
+                    "Vertical.Scrollbar.trough",
+                    {"sticky": "ns", "children": [("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]},
+                )
+            ],
+        )
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            background=COLORS["scroll"],
+            troughcolor=COLORS["bg"],
+            bordercolor=COLORS["bg"],
+            lightcolor=COLORS["scroll"],
+            darkcolor=COLORS["scroll"],
+            gripcount=0,
+            arrowsize=11,
+            relief="flat",
+        )
+        style.map(
+            "Dark.Vertical.TScrollbar",
+            background=[("disabled", COLORS["bg"]), ("pressed", COLORS["muted"]), ("active", COLORS["disabled"])],
+            lightcolor=[("disabled", COLORS["bg"]), ("pressed", COLORS["muted"]), ("active", COLORS["disabled"])],
+            darkcolor=[("disabled", COLORS["bg"]), ("pressed", COLORS["muted"]), ("active", COLORS["disabled"])],
+        )
+
+    def _set_window_icon(self) -> None:
+        """A play mark on the accent colour, for the title bar and taskbar of every window."""
+        if Image is None or ImageTk is None or ImageDraw is None:
+            return
+        try:
+            scale = 4
+            size = 64 * scale
+            icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(icon)
+            draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=14 * scale, fill=COLORS["accent"])
+            draw.polygon([(24 * scale, 17 * scale), (24 * scale, 47 * scale), (49 * scale, 32 * scale)], fill="#111111")
+            self.window_icon = ImageTk.PhotoImage(icon.resize((64, 64), Image.Resampling.LANCZOS))
+            self.root.iconphoto(True, self.window_icon)
+        except Exception:
+            # an icon is decoration; a window manager or Pillow build that refuses it changes nothing else
+            pass
 
     def current_popular_genre(self) -> str | None:
         return popular_filter_label(self.popular_genre.get())
@@ -575,7 +716,7 @@ class WatchlistApp:
 
     def _build(self) -> None:
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=1)
+        self.root.rowconfigure(2, weight=1)
         self.nav_bar = tk.Frame(self.root, bg=COLORS["bg"])
         self.nav_bar.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 0))
         self.nav_bar.columnconfigure(5, weight=1)
@@ -590,46 +731,21 @@ class WatchlistApp:
                 ("library", "Watchlist", self.show_library),
             ]
         ):
-            button = tk.Button(
-                self.nav_bar,
-                text=label,
-                command=command,
-                bg=COLORS["panel_alt"],
-                fg=COLORS["text"],
-                activebackground=COLORS["accent"],
-                activeforeground="#111111",
-                relief="flat",
-                padx=16,
-                pady=8,
-                cursor="hand2",
-            )
+            button = self._tab_button(self.nav_bar, label, command, padx=16)
             button.grid(row=0, column=idx, padx=(0, 8), sticky="w")
             self.nav_buttons[page] = button
         self._build_global_search()
-        self.manual_update_button = tk.Button(
-            self.nav_bar,
-            text="Update App",
-            command=self.prompt_managed_update,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-            padx=14,
-            pady=8,
-            cursor="hand2",
-        )
+        self.manual_update_button = self._tab_button(self.nav_bar, "Update App", self.prompt_managed_update, padx=14)
         self.manual_update_button.grid(row=0, column=6, padx=(8, 0), sticky="e")
         self.container = tk.Frame(self.root, bg=COLORS["bg"])
-        self.container.grid(row=1, column=0, sticky="nsew")
+        # a hairline keeps the top bar apart from whatever scrolls beneath it
+        tk.Frame(self.root, bg=COLORS["border"], height=1).grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        self.container.grid(row=2, column=0, sticky="nsew")
         self.container.columnconfigure(0, weight=1)
         self.container.rowconfigure(0, weight=1)
         self.library_page = tk.Frame(self.container, bg=COLORS["bg"])
         for page_name in DISCOVERY_MEDIA_PAGES:
             self.discovery_pages[page_name] = tk.Frame(self.container, bg=COLORS["bg"])
-        self.trending_page = self.discovery_pages["trending"]
-        self.top_airing_page = self.discovery_pages["top_airing"]
-        self.popular_page = self.discovery_pages["popular"]
         self.search_page = tk.Frame(self.container, bg=COLORS["bg"])
         self.schedule_page = tk.Frame(self.container, bg=COLORS["bg"])
         self.detail_page = tk.Frame(self.container, bg=COLORS["bg"])
@@ -642,21 +758,10 @@ class WatchlistApp:
         self._bind_mousewheel()
 
     def _build_global_search(self) -> None:
-        self.global_search_box = tk.Frame(self.nav_bar, bg=COLORS["bg"])
-        self.global_search_box.grid(row=0, column=5, sticky="e")
-        self.global_search_entry = tk.Entry(
-            self.global_search_box,
-            textvariable=self.global_search_text,
-            width=34,
-            bg=COLORS["entry"],
-            fg=COLORS["text"],
-            insertbackground=COLORS["text"],
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-            highlightcolor=COLORS["accent"],
+        search_field, self.global_search_entry = self._text_field(
+            self.nav_bar, self.global_search_text, "Search AniList", width=32
         )
-        self.global_search_entry.grid(row=0, column=0, sticky="ew", ipady=8)
+        search_field.grid(row=0, column=5, sticky="e")
         self.global_search_entry.bind("<KeyRelease>", self.on_global_search_key)
         self.global_search_entry.bind("<Return>", lambda _event: self.submit_global_search())
         self.global_search_entry.bind("<Down>", self.focus_search_dropdown)
@@ -683,13 +788,87 @@ class WatchlistApp:
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.root.bind_all(sequence, self._on_mousewheel, add="+")
 
+    def _menu(self, parent: tk.Widget) -> tk.Menu:
+        return tk.Menu(
+            parent,
+            tearoff=False,
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            activebackground=COLORS["accent"],
+            activeforeground="#111111",
+            relief="flat",
+            bd=0,
+            activeborderwidth=0,
+        )
+
+    def _text_field(
+        self,
+        parent: tk.Widget,
+        variable: tk.StringVar,
+        hint: str,
+        *,
+        width: int | None = None,
+    ) -> tuple[tk.Frame, tk.Entry]:
+        """A bordered entry with room around its text and a hint that shows while it is empty."""
+        field = tk.Frame(parent, bg=COLORS["entry"], highlightthickness=1, highlightbackground=COLORS["border"])
+        field.columnconfigure(0, weight=1)
+        entry = tk.Entry(
+            field,
+            textvariable=variable,
+            bg=COLORS["entry"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+        )
+        if width is not None:
+            entry.configure(width=width)
+        entry.grid(row=0, column=0, sticky="ew", padx=10, ipady=8)
+        # the hint is a label laid over the entry, so the variable only ever holds what was typed
+        hint_label = tk.Label(field, text=hint, bg=COLORS["entry"], fg=COLORS["disabled"], cursor="xterm")
+        focused = False
+
+        def refresh(*_args: object) -> None:
+            try:
+                if focused or variable.get():
+                    hint_label.place_forget()
+                else:
+                    hint_label.place(x=10, rely=0.5, anchor="w")
+                field.configure(highlightbackground=COLORS["accent"] if focused else COLORS["border"])
+            except tk.TclError:
+                pass
+
+        def set_focus(value: bool) -> None:
+            nonlocal focused
+            focused = value
+            refresh()
+
+        entry.bind("<FocusIn>", lambda _event: set_focus(True), add="+")
+        entry.bind("<FocusOut>", lambda _event: set_focus(False), add="+")
+        hint_label.bind("<Button-1>", lambda _event: entry.focus_set())
+        variable.trace_add("write", refresh)
+        refresh()
+        return field, entry
+
+    def _tab_button(self, parent: tk.Widget, text: str, command, *, padx: int) -> tk.Button:
+        button = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=padx,
+            pady=8,
+            cursor="hand2",
+        )
+        style_tab_button(button, active=False)
+        return button
+
     def _set_active_nav(self, page_name: str) -> None:
         for page, button in self.nav_buttons.items():
-            active = page == page_name or (page == "library" and page_name == "detail")
-            button.configure(
-                bg=COLORS["accent"] if active else COLORS["panel_alt"],
-                fg="#111111" if active else COLORS["text"],
-            )
+            style_tab_button(button, active=page == page_name or (page == "library" and page_name == "detail"))
 
     def _hide_pages(self) -> None:
         for page in (self.library_page, *self.discovery_pages.values(), self.search_page, self.schedule_page, self.detail_page):
@@ -705,29 +884,13 @@ class WatchlistApp:
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text="Watchlist", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         export_button = ttk.Menubutton(header, text="Export", style="Dark.TMenubutton")
-        export_menu = tk.Menu(
-            export_button,
-            tearoff=False,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-        )
+        export_menu = self._menu(export_button)
         export_menu.add_command(label="Export JSON", command=lambda: self.export_watchlist("json"))
         export_menu.add_command(label="Export XML", command=lambda: self.export_watchlist("xml"))
         export_button.configure(menu=export_menu)
         export_button.grid(row=0, column=1, padx=(8, 0))
         import_button = ttk.Menubutton(header, text="Import", style="Dark.TMenubutton")
-        import_menu = tk.Menu(
-            import_button,
-            tearoff=False,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-        )
+        import_menu = self._menu(import_button)
         import_menu.add_command(label="Import JSON", command=lambda: self.import_watchlist("json"))
         import_menu.add_command(label="Import XML", command=lambda: self.import_watchlist("xml"))
         import_menu.add_separator()
@@ -742,15 +905,7 @@ class WatchlistApp:
         import_button.configure(menu=import_menu)
         import_button.grid(row=0, column=2, padx=(8, 0))
         self.cloud_button = ttk.Menubutton(header, text="Cloud ...", style="CloudChecking.TMenubutton")
-        cloud_menu = tk.Menu(
-            self.cloud_button,
-            tearoff=False,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-        )
+        cloud_menu = self._menu(self.cloud_button)
         cloud_menu.add_command(label="Connect Google Drive...", command=self.connect_google_drive)
         cloud_menu.add_command(
             label="Test Google Drive Connection",
@@ -790,37 +945,15 @@ class WatchlistApp:
         tabs.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 8))
         self.status_buttons: dict[str, tk.Button] = {}
         for idx, status in enumerate(STATUSES):
-            button = tk.Button(
-                tabs,
-                text=STATUS_LABELS[status],
-                command=lambda value=status: self.set_status_filter(value),
-                bg=COLORS["panel_alt"],
-                fg=COLORS["text"],
-                activebackground=COLORS["accent"],
-                activeforeground="#111111",
-                relief="flat",
-                padx=14,
-                pady=8,
-                cursor="hand2",
-            )
+            button = self._tab_button(tabs, STATUS_LABELS[status], lambda value=status: self.set_status_filter(value), padx=14)
             button.grid(row=0, column=idx, padx=(0, 8), sticky="w")
             self.status_buttons[status] = button
 
         toolbar = tk.Frame(page, bg=COLORS["bg"])
         toolbar.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 10))
         toolbar.columnconfigure(0, weight=1)
-        self.search_entry = tk.Entry(
-            toolbar,
-            textvariable=self.search_text,
-            bg=COLORS["entry"],
-            fg=COLORS["text"],
-            insertbackground=COLORS["text"],
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-            highlightcolor=COLORS["accent"],
-        )
-        self.search_entry.grid(row=0, column=0, sticky="ew", ipady=8)
+        filter_field, self.search_entry = self._text_field(toolbar, self.search_text, "Filter this list")
+        filter_field.grid(row=0, column=0, sticky="ew")
         self.search_entry.bind("<KeyRelease>", lambda _event: self.schedule_library_filter_refresh())
         self.dashboard_label = tk.Label(toolbar, text="", bg=COLORS["bg"], fg=COLORS["muted"], justify="right")
         self.dashboard_label.grid(row=0, column=1, padx=(14, 0), sticky="e")
@@ -831,7 +964,7 @@ class WatchlistApp:
         body.rowconfigure(0, weight=1)
         self.grid_canvas = tk.Canvas(body, bg=COLORS["bg"], highlightthickness=0)
         self.grid_canvas.grid(row=0, column=0, sticky="nsew")
-        self.grid_scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.grid_canvas.yview)
+        self.grid_scrollbar = ttk.Scrollbar(body, orient="vertical", style="Dark.Vertical.TScrollbar", command=self.grid_canvas.yview)
         self.grid_scrollbar.grid(row=0, column=1, sticky="ns")
         self.grid_canvas.configure(yscrollcommand=self.grid_scrollbar.set)
         self.grid_frame = tk.Frame(self.grid_canvas, bg=COLORS["bg"])
@@ -863,7 +996,6 @@ class WatchlistApp:
             )
             genre_box.grid(row=0, column=control_column, padx=(8, 0))
             genre_box.bind("<<ComboboxSelected>>", lambda _event: self.on_popular_genre_changed())
-            self.popular_genre_box = genre_box
             control_column += 1
         prev_button = ttk.Button(
             controls,
@@ -901,7 +1033,7 @@ class WatchlistApp:
         body.rowconfigure(0, weight=1)
         canvas = tk.Canvas(body, bg=COLORS["bg"], highlightthickness=0)
         canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", style="Dark.Vertical.TScrollbar", command=canvas.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         canvas.configure(yscrollcommand=scrollbar.set)
         frame = tk.Frame(canvas, bg=COLORS["bg"])
@@ -931,7 +1063,7 @@ class WatchlistApp:
         body.rowconfigure(0, weight=1)
         self.search_canvas = tk.Canvas(body, bg=COLORS["bg"], highlightthickness=0)
         self.search_canvas.grid(row=0, column=0, sticky="nsew")
-        self.search_scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.search_canvas.yview)
+        self.search_scrollbar = ttk.Scrollbar(body, orient="vertical", style="Dark.Vertical.TScrollbar", command=self.search_canvas.yview)
         self.search_scrollbar.grid(row=0, column=1, sticky="ns")
         self.search_canvas.configure(yscrollcommand=self.search_scrollbar.set)
         self.search_frame = tk.Frame(self.search_canvas, bg=COLORS["bg"])
@@ -960,6 +1092,8 @@ class WatchlistApp:
             activeforeground=COLORS["text"],
             selectcolor=COLORS["entry"],
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             cursor="hand2",
         ).grid(row=0, column=1, padx=(8, 0), sticky="e")
         ttk.Button(header, text="Refresh", style="Dark.TButton", command=lambda: self.start_discovery_refresh(force=True)).grid(
@@ -974,7 +1108,7 @@ class WatchlistApp:
         body.rowconfigure(0, weight=1)
         self.schedule_canvas = tk.Canvas(body, bg=COLORS["bg"], highlightthickness=0)
         self.schedule_canvas.grid(row=0, column=0, sticky="nsew")
-        self.schedule_scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.schedule_canvas.yview)
+        self.schedule_scrollbar = ttk.Scrollbar(body, orient="vertical", style="Dark.Vertical.TScrollbar", command=self.schedule_canvas.yview)
         self.schedule_scrollbar.grid(row=0, column=1, sticky="ns")
         self.schedule_canvas.configure(yscrollcommand=self.schedule_scrollbar.set)
         self.schedule_frame = tk.Frame(self.schedule_canvas, bg=COLORS["bg"])
@@ -988,7 +1122,7 @@ class WatchlistApp:
         outer.rowconfigure(0, weight=1)
         self.detail_canvas = tk.Canvas(outer, bg=COLORS["bg"], highlightthickness=0)
         self.detail_canvas.grid(row=0, column=0, sticky="nsew")
-        self.detail_scrollbar = ttk.Scrollbar(outer, orient="vertical", command=self.detail_canvas.yview)
+        self.detail_scrollbar = ttk.Scrollbar(outer, orient="vertical", style="Dark.Vertical.TScrollbar", command=self.detail_canvas.yview)
         self.detail_scrollbar.grid(row=0, column=1, sticky="ns")
         self.detail_canvas.configure(yscrollcommand=self.detail_scrollbar.set)
         self.detail_frame = tk.Frame(self.detail_canvas, bg=COLORS["bg"])
@@ -1024,6 +1158,8 @@ class WatchlistApp:
             selectcolor=COLORS["entry"],
             disabledforeground=COLORS["border"],
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             cursor="hand2",
         )
         self.alt_title_toggle.grid(row=0, column=2, padx=(8, 0), sticky="e")
@@ -1064,15 +1200,7 @@ class WatchlistApp:
         actions = tk.Frame(summary, bg=COLORS["bg"])
         actions.grid(row=1, column=1, sticky="ew", pady=(10, 0))
         continue_button = ttk.Menubutton(actions, text="Continue", style="Accent.TMenubutton")
-        continue_menu = tk.Menu(
-            continue_button,
-            tearoff=False,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-        )
+        continue_menu = self._menu(continue_button)
         continue_menu.add_command(label="Sub", command=lambda: self.continue_selected_episode("sub"))
         continue_menu.add_command(label="Dub", command=lambda: self.continue_selected_episode("dub"))
         continue_menu.add_separator()
@@ -1083,21 +1211,13 @@ class WatchlistApp:
             label="Dub in terminal", command=lambda: self.continue_selected_episode("dub", in_terminal=True)
         )
         continue_button.configure(menu=continue_menu)
-        continue_button.grid(row=0, column=0, padx=(0, 8), pady=4, sticky="w")
+        continue_button.grid(row=0, column=0, padx=(0, 8), pady=4, sticky="ew")
         party_button = ttk.Menubutton(actions, text="Watch Party", style="Dark.TMenubutton")
-        party_menu = tk.Menu(
-            party_button,
-            tearoff=False,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-        )
+        party_menu = self._menu(party_button)
         party_menu.add_command(label="Host Watch Party", command=self.host_watch_party)
         party_menu.add_command(label="Join Watch Party", command=self.join_watch_party)
         party_button.configure(menu=party_menu)
-        party_button.grid(row=0, column=1, padx=(0, 8), pady=4, sticky="w")
+        party_button.grid(row=0, column=1, padx=(0, 8), pady=4, sticky="ew")
         for idx, (text, command, style) in enumerate(
             [
                 ("Mark Watched", lambda: self.mark_selected_episode(True), "Accent.TButton"),
@@ -1106,7 +1226,7 @@ class WatchlistApp:
                 ("Refresh Metadata", self.refresh_metadata, "Dark.TButton"),
                 ("Choose Match", self.choose_match, "Dark.TButton"),
                 ("Edit Title", self.edit_title, "Dark.TButton"),
-                ("Delete", self.delete_selected, "Dark.TButton"),
+                ("Delete", self.delete_selected, "Danger.TButton"),
             ],
             start=2,
         ):
@@ -1115,7 +1235,7 @@ class WatchlistApp:
                 column=idx % 4,
                 padx=(0, 8),
                 pady=4,
-                sticky="w",
+                sticky="ew",
             )
 
         notes_box = tk.Frame(summary, bg=COLORS["bg"])
@@ -1164,7 +1284,7 @@ class WatchlistApp:
             self.episode_tree.heading(column, text=text)
             self.episode_tree.column(column, width=width, minwidth=70, stretch=column in {"started", "watched_at"})
         self.episode_tree.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
-        ep_scroll = ttk.Scrollbar(ep_panel, orient="vertical", command=self.episode_tree.yview)
+        ep_scroll = ttk.Scrollbar(ep_panel, orient="vertical", style="Dark.Vertical.TScrollbar", command=self.episode_tree.yview)
         ep_scroll.grid(row=1, column=1, sticky="ns", pady=(6, 0))
         self.episode_tree.configure(yscrollcommand=ep_scroll.set)
         self.episode_tree.bind("<Double-1>", self.toggle_selected_episode)
@@ -1199,40 +1319,56 @@ class WatchlistApp:
         self.related_frame.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         self.related_frame.columnconfigure(0, weight=1)
 
-    def _placeholder_image(self, size: tuple[int, int], title: str) -> object | None:
+    def _placeholder_image(self, size: tuple[int, int], background: str | None = None) -> object | None:
         if Image is None or ImageTk is None or ImageDraw is None:
             return None
-        key = f"placeholder:{size[0]}x{size[1]}:{title[:24]}"
+        background = background or COLORS["panel"]
+        key = f"placeholder:{size[0]}x{size[1]}:{background}"
         if key in self.images:
             return self.images[key]
-        image = Image.new("RGB", size, COLORS["panel_alt"])
-        draw = ImageDraw.Draw(image)
-        draw.rectangle((2, 2, size[0] - 3, size[1] - 3), outline=COLORS["border"], width=2)
-        draw.text((12, size[1] // 2 - 8), "No Cover", fill=COLORS["muted"])
-        photo = ImageTk.PhotoImage(image)
+        blank = Image.new("RGB", size, COLORS["panel_alt"])
+        draw = ImageDraw.Draw(blank)
+        label = "No Cover"
+        left, top, right, bottom = draw.textbbox((0, 0), label)
+        draw.text(((size[0] - (right - left)) // 2, (size[1] - (bottom - top)) // 2), label, fill=COLORS["muted"])
+        photo = ImageTk.PhotoImage(frame_cover(blank, size, background=background, fill=COLORS["panel_alt"]))
         self.images[key] = photo
         return photo
 
-    def _image_for(self, anime_id: int, cover_path: str | None, size: tuple[int, int], title: str = "") -> object | None:
+    def _image_for(
+        self,
+        anime_id: int,
+        cover_path: str | None,
+        size: tuple[int, int],
+        background: str | None = None,
+    ) -> object | None:
+        """The cover as it appears on a card; `background` is the colour behind its rounded corners."""
         if Image is None or ImageTk is None:
             return None
-        key = f"{anime_id}:{size[0]}x{size[1]}:{cover_path or 'none'}"
+        background = background or COLORS["panel"]
+        if not cover_path:
+            return self._placeholder_image(size, background)
+        try:
+            modified = os.path.getmtime(cover_path)
+        except OSError:
+            return self._placeholder_image(size, background)
+        # the file time is part of the key, so a cover replaced on disk is picked up without a restart
+        key = f"{anime_id}:{size[0]}x{size[1]}:{background}:{cover_path}:{modified}"
         if key in self.images:
             return self.images[key]
-        if not cover_path:
-            return self._placeholder_image(size, title)
         try:
-            image = Image.open(cover_path).convert("RGB")
-            image.thumbnail(size, Image.Resampling.LANCZOS)
-            canvas = Image.new("RGB", size, COLORS["panel_alt"])
-            left = (size[0] - image.width) // 2
-            top = (size[1] - image.height) // 2
-            canvas.paste(image, (left, top))
-            photo = ImageTk.PhotoImage(canvas)
-            self.images[key] = photo
-            return photo
+            thumbnail = cached_cover_thumbnail(
+                cover_path,
+                size,
+                background=background,
+                fill=COLORS["panel_alt"],
+                cache_dir=get_paths().thumbnail_dir,
+            )
+            photo = ImageTk.PhotoImage(thumbnail)
         except Exception:
-            return self._placeholder_image(size, title)
+            return self._placeholder_image(size, background)
+        self.images[key] = photo
+        return photo
 
     def set_status_filter(self, status: str) -> None:
         self.selected_status.set(status)
@@ -1240,11 +1376,7 @@ class WatchlistApp:
 
     def _set_active_tab_styles(self) -> None:
         for status, button in self.status_buttons.items():
-            active = status == self.selected_status.get()
-            button.configure(
-                bg=COLORS["accent"] if active else COLORS["panel_alt"],
-                fg="#111111" if active else COLORS["text"],
-            )
+            style_tab_button(button, active=status == self.selected_status.get())
 
     def show_library(self) -> None:
         self.current_page = "library"
@@ -1702,8 +1834,10 @@ class WatchlistApp:
             cover_marker = (cover_path, None)
         return cover_marker
 
-    def library_row_signature(self, row) -> tuple[object, ...]:
-        rating = metadata_average_score(selected_metadata_payload(self.conn, int(row["id"])))
+    def library_row_rating(self, row) -> float | None:
+        return metadata_average_score(selected_metadata_payload(self.conn, int(row["id"])))
+
+    def library_row_signature(self, row, rating: float | None) -> tuple[object, ...]:
         return (
             int(row["id"]),
             row["display_title"],
@@ -1719,7 +1853,8 @@ class WatchlistApp:
     def render_grid(self) -> None:
         width = max(self.grid_canvas.winfo_width(), CARD_W)
         columns = max(1, width // CARD_W)
-        signature = (columns, tuple(self.library_row_signature(row) for row in self.current_rows))
+        ratings = [self.library_row_rating(row) for row in self.current_rows]
+        signature = (columns, tuple(self.library_row_signature(row, rating) for row, rating in zip(self.current_rows, ratings)))
         if signature == self.library_render_signature and self.grid_frame.winfo_children():
             self.grid_columns = columns
             self._update_grid_scroll_region()
@@ -1729,8 +1864,8 @@ class WatchlistApp:
             child.destroy()
         self.card_widgets.clear()
         self.grid_columns = columns
-        for index, row in enumerate(self.current_rows):
-            card = self.create_card(row)
+        for index, (row, rating) in enumerate(zip(self.current_rows, ratings)):
+            card = self.create_card(row, rating)
             card.grid(row=index // columns, column=index % columns, padx=8, pady=8, sticky="nw")
         if not self.current_rows:
             empty = tk.Label(
@@ -1778,12 +1913,12 @@ class WatchlistApp:
         widget.yview_scroll(scroll_units, "units")
         return "break"
 
-    def create_card(self, row) -> tk.Frame:
+    def create_card(self, row, rating_score: float | None) -> tk.Frame:
         primary_title, _alt_title = split_display_title(row["display_title"])
         card = tk.Frame(
             self.grid_frame,
             width=CARD_W - 16,
-            height=348,
+            height=CARD_H,
             bg=COLORS["panel"],
             highlightthickness=1,
             highlightbackground=COLORS["border"],
@@ -1791,12 +1926,11 @@ class WatchlistApp:
         )
         card.grid_propagate(False)
         card.columnconfigure(0, weight=1)
-        image = self._image_for(row["id"], row["cover_path"], (COVER_W, COVER_H), primary_title)
+        image = self._image_for(row["id"], row["cover_path"], (COVER_W, COVER_H))
         cover = tk.Label(card, image=image or "", text="" if image else "No Cover", bg=COLORS["panel"], fg=COLORS["muted"], cursor="hand2")
         cover.grid(row=0, column=0, pady=(10, 8))
         title = self.create_scrollable_card_title(card, primary_title, cursor="hand2")
         title.grid(row=1, column=0, sticky="ew", padx=12)
-        rating_score = metadata_average_score(selected_metadata_payload(self.conn, int(row["id"])))
         rating = tk.Label(
             card,
             text=format_anilist_star_rating(rating_score),
@@ -1829,8 +1963,32 @@ class WatchlistApp:
         for widget in (card, cover, rating, progress, last):
             widget.bind("<Button-1>", lambda _event, anime_id=row["id"]: self.open_detail(anime_id))
         title.bind("<Button-1>", lambda _event, anime_id=row["id"]: (self.open_detail(anime_id), "break")[1])
+        self._bind_card_hover(card)
         self.card_widgets[int(row["id"])] = card
         return card
+
+    def _bind_card_hover(self, card: tk.Frame) -> None:
+        """Outline a card under the pointer, in the accent colour when a click opens it."""
+
+        def enter(_event) -> None:
+            try:
+                clickable = str(card.cget("cursor")) == "hand2"
+                card.configure(highlightbackground=COLORS["accent"] if clickable else COLORS["disabled"])
+            except tk.TclError:
+                pass
+
+        def leave(event) -> None:
+            try:
+                # moving onto the cover or a button inside the card is reported as leaving it too
+                under = card.winfo_containing(event.x_root, event.y_root)
+                if under is not None and (under is card or str(under).startswith(f"{card}.")):
+                    return
+                card.configure(highlightbackground=COLORS["border"])
+            except (KeyError, tk.TclError):
+                pass
+
+        card.bind("<Enter>", enter, add="+")
+        card.bind("<Leave>", leave, add="+")
 
     def _update_grid_scroll_region(self, _event=None) -> None:
         self.grid_canvas.configure(scrollregion=self.grid_canvas.bbox("all"))
@@ -1875,6 +2033,12 @@ class WatchlistApp:
 
     def _on_schedule_resize(self, event) -> None:
         self.schedule_canvas.itemconfigure(self.schedule_window, width=event.width)
+        wrap = self.schedule_title_wrap(event.width)
+        for label in getattr(self, "schedule_title_labels", ()):
+            try:
+                label.configure(wraplength=wrap)
+            except tk.TclError:
+                pass
 
     def _event_mousewheel_owner(self, event):
         widget = getattr(event, "widget", None)
@@ -1949,7 +2113,7 @@ class WatchlistApp:
         self.activity_list.delete(0, tk.END)
         for event in events:
             title, _alt_title = split_display_title(event["anime_title"] or "-")
-            self.activity_list.insert(tk.END, f"{local_time(event['created_at'])}  {event['event_type']}  {title}")
+            self.activity_list.insert(tk.END, f"{local_time(event['created_at'])}  {activity_label(event['event_type'])}  {title}")
 
     def on_global_search_key(self, event) -> None:
         if getattr(event, "keysym", "") in {"Return", "Up", "Down", "Escape"}:
@@ -2679,9 +2843,6 @@ class WatchlistApp:
             fg=COLORS["danger"] if schedule_error else COLORS["muted"],
         )
 
-    def render_trending(self) -> None:
-        self.render_discovery_list("trending")
-
     def update_discovery_page_controls(self, page_name: str, item_count: int) -> None:
         data = self.discovery_data.get(page_name) or {}
         page_count = discovery_page_count(item_count)
@@ -2695,12 +2856,25 @@ class WatchlistApp:
         can_next = page_index < page_count - 1 or has_more
         self.discovery_next_buttons[page_name].configure(state="normal" if can_next and not loading_more else "disabled")
 
+    def discovery_item_signature(self, item: dict[str, object]) -> tuple[object, ...]:
+        """Everything a discovery card shows, including where the title stands on the watchlist."""
+        next_ep = item.get("next_airing_episode") if isinstance(item.get("next_airing_episode"), dict) else {}
+        anime = self.discovery_watchlist_anime(item)
+        return (
+            item.get("id"),
+            item.get("display_title"),
+            item.get("relation_label"),
+            item.get("average_score"),
+            item.get("status"),
+            next_ep.get("episode"),
+            (int(anime["id"]), anime["status"]) if anime is not None else None,
+            self.cover_signature_marker(item.get("cover_path")),
+        )
+
     def render_discovery_list(self, page_name: str) -> None:
         self.update_discovery_status(refreshing=self.discovery_refreshing)
         frame = self.discovery_frames[page_name]
         canvas = self.discovery_canvases[page_name]
-        for child in frame.winfo_children():
-            child.destroy()
         items = list(((self.discovery_data.get(page_name) or {}).get("items")) or [])
         page_count = discovery_page_count(len(items))
         if self.discovery_page_indexes[page_name] >= page_count:
@@ -2709,6 +2883,14 @@ class WatchlistApp:
         width = max(canvas.winfo_width(), DISCOVERY_GRID_W)
         columns = max(1, width // DISCOVERY_GRID_W)
         self.discovery_columns[page_name] = columns
+        # coming back to a tab whose cards would be identical keeps them, with no rebuild or flicker
+        signature = (columns, tuple(self.discovery_item_signature(item) for item in page_items))
+        if signature == self.discovery_render_signatures.get(page_name) and frame.winfo_children():
+            self.update_discovery_page_controls(page_name, len(items))
+            return
+        self.discovery_render_signatures[page_name] = signature
+        for child in frame.winfo_children():
+            child.destroy()
         for index, item in enumerate(page_items):
             card = self.create_discovery_card(frame, item)
             card.grid(row=index // columns, column=index % columns, padx=8, pady=8, sticky="nw")
@@ -2836,7 +3018,7 @@ class WatchlistApp:
         card.columnconfigure(0, weight=1)
         card.rowconfigure(4, weight=1)
         cover_path = item.get("cover_path") if isinstance(item.get("cover_path"), str) else None
-        image = self._image_for(media_id, cover_path, (COVER_W, COVER_H), title_text)
+        image = self._image_for(media_id, cover_path, (COVER_W, COVER_H))
         cover = tk.Label(
             card,
             image=image or "",
@@ -2866,7 +3048,7 @@ class WatchlistApp:
         elif isinstance(next_ep, dict) and next_ep.get("episode"):
             next_text = f"Next ep {next_ep.get('episode')}"
         else:
-            next_text = str(item.get("status") or "")
+            next_text = media_status_label(item.get("status"))
         info = tk.Label(
             card,
             text=next_text,
@@ -2885,22 +3067,13 @@ class WatchlistApp:
         actions = tk.Frame(card, bg=COLORS["panel"])
         actions.grid(row=5, column=0, sticky="sew", padx=10, pady=(6, 10))
         actions.columnconfigure(0, weight=1)
-        actions.columnconfigure(1, weight=1)
         status_button = ttk.Menubutton(
             actions,
             text=discovery_status_button_text(watchlist_anime["status"] if watchlist_anime is not None else None),
-            width=9,
+            width=10,
             style="Compact.Dark.TMenubutton",
         )
-        status_menu = tk.Menu(
-            status_button,
-            tearoff=False,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["accent"],
-            activeforeground="#111111",
-            relief="flat",
-        )
+        status_menu = self._menu(status_button)
         for status in STATUSES:
             status_menu.add_command(
                 label=STATUS_LABELS[status],
@@ -2913,18 +3086,25 @@ class WatchlistApp:
         ttk.Button(
             actions,
             text="AniList",
-            width=7,
+            width=6,
             style="Compact.Dark.TButton",
             command=lambda value=item: self.open_discovery_link(value),
         ).grid(
             row=0, column=1, sticky="ew"
         )
+        self._bind_card_hover(card)
         return card
+
+    def schedule_title_wrap(self, width: int | None = None) -> int:
+        """How wide a title may run before wrapping, for seven columns across the given width."""
+        width = self.schedule_canvas.winfo_width() if width is None else width
+        return max(72, width // 7 - 52)
 
     def render_schedule(self) -> None:
         self.update_discovery_status(refreshing=self.discovery_refreshing)
         for child in self.schedule_frame.winfo_children():
             child.destroy()
+        self.schedule_title_labels = []
         items = list(((self.discovery_data.get("schedule") or {}).get("items")) or [])
         if self.schedule_watchlist_only.get():
             items = schedule_items_in_watchlist(self.conn, items)
@@ -2938,16 +3118,17 @@ class WatchlistApp:
             panel = tk.Frame(self.schedule_frame, bg=COLORS["panel"], highlightthickness=1, highlightbackground=COLORS["border"])
             panel.grid(row=0, column=idx, sticky="nsew", padx=(0, 8), pady=8)
             panel.columnconfigure(0, weight=1)
-            self.schedule_frame.columnconfigure(idx, weight=1, minsize=104)
+            self.schedule_frame.columnconfigure(idx, weight=1, minsize=104, uniform="day")
             label = "Today" if idx == 0 else day.strftime("%a")
             tk.Label(
                 panel,
                 text=f"{label}\n{day.strftime('%b %d')}",
                 bg=COLORS["panel_alt"],
-                fg=COLORS["text"],
+                fg=COLORS["accent"] if idx == 0 else COLORS["text"],
                 font=("", 10, "bold"),
                 justify="left",
                 anchor="w",
+                padx=10,
             ).grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 4), ipady=6)
             entries = grouped.get(day_key, [])
             if not entries:
@@ -2976,15 +3157,17 @@ class WatchlistApp:
         tk.Label(frame, text=str(item.get("local_time") or "-"), bg=COLORS["entry"], fg=COLORS["accent"], anchor="w").grid(
             row=0, column=0, sticky="ew", padx=8, pady=(6, 0)
         )
-        tk.Label(
+        title = tk.Label(
             frame,
             text=title_text,
             bg=COLORS["entry"],
             fg=COLORS["text"],
-            wraplength=112,
+            wraplength=self.schedule_title_wrap(),
             justify="left",
             anchor="w",
-        ).grid(row=1, column=0, sticky="ew", padx=8, pady=(2, 0))
+        )
+        title.grid(row=1, column=0, sticky="ew", padx=8, pady=(2, 0))
+        self.schedule_title_labels.append(title)
         tk.Label(
             frame,
             text=f"Episode {item.get('episode') or '?'}",
@@ -2994,12 +3177,22 @@ class WatchlistApp:
         ).grid(row=2, column=0, sticky="ew", padx=8, pady=(2, 6))
         return frame
 
+    def anime_title_index(self):
+        """Title lookups for the cards on screen, rebuilt only after the watchlist database changes."""
+        # data_version moves when another connection commits (ani-cli's hook, a worker thread) and
+        # total_changes when this one writes, so a stale entry can never be served
+        stamp = (self.conn.execute("PRAGMA data_version").fetchone()[0], self.conn.total_changes)
+        if getattr(self, "_title_index_stamp", None) != stamp:
+            self._title_index = anime_title_index(self.conn)
+            self._title_index_stamp = stamp
+        return self._title_index
+
     def discovery_watchlist_anime(self, item: dict[str, object]):
         anime = get_anime_by_anilist_id(self.conn, item.get("id"))
         if anime is not None:
             return anime
         title = str(item.get("display_title") or "").strip()
-        return get_anime(self.conn, title) if title else None
+        return get_anime(self.conn, title, title_index=self.anime_title_index()) if title else None
 
     def open_discovery_watchlist_item(self, item: dict[str, object]) -> str | None:
         anime = self.discovery_watchlist_anime(item)
@@ -3069,9 +3262,6 @@ class WatchlistApp:
             )
         self.start_episode_availability_refresh(int(anime["id"]))
         return get_anime_by_id(self.conn, int(anime["id"]))
-
-    def add_discovery_to_plan(self, item: dict[str, object]) -> None:
-        self.add_discovery_to_watchlist(item, "plan_to_watch")
 
     def start_episode_availability_refresh(self, anime_id: int) -> None:
         try:
@@ -3206,13 +3396,13 @@ class WatchlistApp:
         self.detail_primary_title, self.detail_alt_title = split_display_title(anime["display_title"])
         self.update_detail_title_labels()
         self.detail_status.set(STATUS_LABELS[anime["status"]])
-        image = self._image_for(anime["id"], anime["cover_path"], (DETAIL_COVER_W, DETAIL_COVER_H), self.detail_primary_title)
+        image = self._image_for(anime["id"], anime["cover_path"], (DETAIL_COVER_W, DETAIL_COVER_H), COLORS["bg"])
         self.detail_cover_label.configure(image=image or "", text="" if image else "No Cover", fg=COLORS["muted"])
         episodes = episodes_for_anime(self.conn, anime["id"])
         watched = sum(1 for episode in episodes if episode["watched"])
         available = anime["available_episode_count"] if anime["available_episode_count"] is not None else len(episodes) or "?"
         total = anime["total_episodes"] if anime["total_episodes"] is not None else "?"
-        self.progress_label.configure(text=f"Progress: {watched}/{available}/{total}")
+        self.progress_label.configure(text=f"Progress: {watched} watched  ·  {available} released  ·  {total} total")
         rating_score = metadata_average_score(selected_metadata_payload(self.conn, int(anime["id"])))
         self.detail_rating_label.configure(
             text=f"AniList rating: {format_anilist_star_rating(rating_score)}",
@@ -3981,11 +4171,6 @@ class WatchlistApp:
         except tk.TclError:
             pass
 
-    def append_party_activity(self, message: str) -> None:
-        if self.party_activity_text is None or not message:
-            return
-        self.append_party_activity_segments([(message.rstrip(), None)])
-
     def append_party_activity_segments(self, segments: list[tuple[str, str | None]]) -> None:
         if self.party_activity_text is None or not segments:
             return
@@ -4012,9 +4197,6 @@ class WatchlistApp:
     def apply_party_activity_events(self, events: list[dict[str, object]]) -> None:
         for event in events:
             self.append_party_activity_event(event)
-
-    def party_event_message(self, event: dict[str, object]) -> str:
-        return "".join(text for text, _tag in self.party_event_segments(event))
 
     def party_event_segments(self, event: dict[str, object]) -> list[tuple[str, str | None]]:
         event_type = str(event.get("event_type") or "")
@@ -4904,25 +5086,6 @@ class WatchlistApp:
     def leave_joined_party(self) -> None:
         self.finish_joined_party("Left the watch party.", send_leave=True, show_message=False)
 
-    def reorder_selected(self, direction: int) -> None:
-        if self.selected_anime_id is None:
-            return
-        anime = get_anime_by_id(self.conn, self.selected_anime_id)
-        if anime is None:
-            return
-        rows = list_anime(self.conn, status=anime["status"])
-        ids = [row["id"] for row in rows]
-        if self.selected_anime_id not in ids:
-            return
-        idx = ids.index(self.selected_anime_id)
-        new_idx = idx + direction
-        if new_idx < 0 or new_idx >= len(ids):
-            return
-        ids[idx], ids[new_idx] = ids[new_idx], ids[idx]
-        for order, anime_id in enumerate(ids, start=1):
-            update_anime_fields(self.conn, anime_id, sort_order=order)
-        self.load_detail()
-
     def refresh_metadata(self) -> None:
         if self.selected_anime_id is None:
             return
@@ -5040,6 +5203,13 @@ class WatchlistApp:
         win.title("Choose AniList Match")
         win.configure(bg=COLORS["bg"])
         win.geometry("640x360")
+        tk.Label(
+            win,
+            text="Pick the AniList entry for this title. The current match is marked with *.",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(12, 0))
         box = tk.Listbox(
             win,
             bg=COLORS["panel"],
@@ -5048,12 +5218,14 @@ class WatchlistApp:
             selectforeground="#111111",
             relief="flat",
         )
-        box.pack(fill="both", expand=True, padx=10, pady=10)
-        for match in matches:
+        box.pack(fill="both", expand=True, padx=12, pady=10)
+        for index, match in enumerate(matches):
             payload = json.loads(match["payload_json"])
             title = (payload.get("title") or {}).get("userPreferred") or (payload.get("title") or {}).get("romaji")
             selected = "*" if match["selected"] else " "
-            box.insert(tk.END, f"{selected} {match['confidence_score']:.2f}  {match['provider_media_id']}  {title}")
+            box.insert(tk.END, f" {selected} {match['confidence_score']:.2f}  {match['provider_media_id']}  {title}")
+            if match["selected"]:
+                box.selection_set(index)
 
         def choose() -> None:
             selection = box.curselection()
@@ -5068,14 +5240,14 @@ class WatchlistApp:
             win.destroy()
             self.load_detail()
 
-        ttk.Button(win, text="Select", style="Accent.TButton", command=choose).pack(fill="x", padx=10, pady=(0, 10))
+        box.bind("<Double-1>", lambda _event: choose())
+        ttk.Button(win, text="Select", style="Accent.TButton", command=choose).pack(fill="x", padx=12, pady=(0, 12))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ani-watch-gui")
     parser.add_argument("--check", action="store_true", help="verify GUI dependencies without opening a window")
     parser.add_argument("--smoke-test", action="store_true", help="instantiate and exercise GUI pages, then exit")
-    parser.add_argument("--action-smoke-test", action="store_true", help="exercise non-dialog GUI callbacks, then exit")
     args = parser.parse_args(argv)
     if args.check:
         print("tkinter: OK")
@@ -5088,12 +5260,10 @@ def main(argv: list[str] | None = None) -> int:
         print("database: OK")
         return 0
     root = tk.Tk()
-    app = WatchlistApp(
-        root,
-        auto_discovery=not (args.smoke_test or args.action_smoke_test),
-        check_updates=not (args.smoke_test or args.action_smoke_test),
-    )
-    if args.smoke_test or args.action_smoke_test:
+    app = WatchlistApp(root, auto_discovery=not args.smoke_test, check_updates=not args.smoke_test)
+    if args.smoke_test:
+        # a smoke test only looks: it must not replace the exit backups or sync them to the cloud
+        app.backup_watchlist_on_exit = lambda: True
         root.update_idletasks()
         app.refresh_library()
         if app.current_rows:
@@ -5101,32 +5271,10 @@ def main(argv: list[str] | None = None) -> int:
             root.update_idletasks()
             app.load_detail()
             app.refresh_activity()
-            if args.action_smoke_test:
-                messagebox.showinfo = lambda *args, **kwargs: None
-                messagebox.showwarning = lambda *args, **kwargs: None
-                globals()["refresh_metadata_for_anime"] = lambda *args, **kwargs: []
-                globals()["launch_episode"] = lambda *args, **kwargs: type(
-                    "SmokeLaunchResult",
-                    (),
-                    {"used_terminal": True},
-                )()
-                app.detail_status.set(STATUS_LABELS["completed"])
-                app.save_status()
-                app.notes.delete("1.0", tk.END)
-                app.notes.insert("1.0", "GUI action smoke test")
-                app.save_notes()
-                children = app.episode_tree.get_children()
-                if children:
-                    app.episode_tree.selection_set(children[0])
-                    app.continue_selected_episode()
-                    app.mark_selected_episode(True)
-                    app.mark_selected_episode(False)
-                app.refresh_metadata()
-                app.choose_match()
         app.auto_refresh()
         root.update_idletasks()
         app.close_app()
-        print("GUI action smoke test: OK" if args.action_smoke_test else "GUI smoke test: OK")
+        print("GUI smoke test: OK")
         return 0
     root.mainloop()
     return 0

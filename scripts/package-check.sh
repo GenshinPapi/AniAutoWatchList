@@ -39,10 +39,6 @@ else
     printf '%s\n' "shellcheck not installed; skipping"
 fi
 
-if grep -R "REPLACE-ME" pyproject.toml README.md NOTICE.md >/dev/null 2>&1; then
-    printf '%s\n' "WARN: replace REPLACE-ME GitHub URLs before publishing."
-fi
-
 if [ -d ani-cli/.git ]; then
     printf '%s\n' "NOTE: ani-cli/.git exists locally. It is ignored by .gitignore and should not be committed."
 fi

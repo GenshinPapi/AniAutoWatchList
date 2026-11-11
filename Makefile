@@ -1,4 +1,4 @@
-.PHONY: test shellcheck gui-check package-check install-user uninstall-user export-upload-tree
+.PHONY: test shellcheck gui-check package-check install-user uninstall-user
 
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then printf ".venv/bin/python"; else printf "python3"; fi)
 
@@ -27,10 +27,3 @@ install-user:
 
 uninstall-user:
 	scripts/uninstall-user.sh
-
-export-upload-tree:
-	@if [ -z "$(DEST)" ]; then \
-		echo "usage: make export-upload-tree DEST=/tmp/ani-watchlist-upload"; \
-		exit 2; \
-	fi
-	scripts/export-upload-tree.sh "$(DEST)"

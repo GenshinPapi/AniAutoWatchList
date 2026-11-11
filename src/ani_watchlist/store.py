@@ -116,7 +116,25 @@ def episode_title(value: Any) -> str | None:
     return None
 
 
-def get_anime(conn: sqlite3.Connection, title: str) -> sqlite3.Row | None:
+def anime_title_index(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    """The first anime, in id order, behind every title match key.
+
+    get_anime() falls back to comparing a title with every entry; a caller that looks up many
+    titles between database changes can build this once and hand it over instead.
+    """
+    index: dict[str, sqlite3.Row] = {}
+    for row in conn.execute("SELECT * FROM anime ORDER BY id"):
+        for key in _anime_title_match_keys(row):
+            index.setdefault(key, row)
+    return index
+
+
+def get_anime(
+    conn: sqlite3.Connection,
+    title: str,
+    *,
+    title_index: dict[str, sqlite3.Row] | None = None,
+) -> sqlite3.Row | None:
     canonical = canonicalize_title(title)
     clean_title = clean_display_title(title)
     row = conn.execute(
@@ -159,6 +177,10 @@ def get_anime(conn: sqlite3.Connection, title: str) -> sqlite3.Row | None:
     if row is not None:
         return row
     keys = _title_match_keys(title)
+    if title_index is not None:
+        # the same answer as the scan below: the lowest-id entry sharing any key
+        matches = [title_index[key] for key in keys if key in title_index]
+        return min(matches, key=lambda match: match["id"]) if matches else None
     for candidate in conn.execute("SELECT * FROM anime ORDER BY id"):
         if keys & _anime_title_match_keys(candidate):
             return candidate
@@ -350,7 +372,7 @@ def get_or_create_episode(conn: sqlite3.Connection, anime_id: int, episode: str)
     existing = find_episode(conn, anime_id, episode)
     if existing is not None:
         return existing, False
-    rows = upsert_episodes(conn, anime_id, [episode])
+    upsert_episodes(conn, anime_id, [episode])
     row = find_episode(conn, anime_id, episode)
     if row is None:
         raise RuntimeError("episode insert failed")

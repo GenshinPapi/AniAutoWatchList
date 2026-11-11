@@ -15,7 +15,6 @@ TRENDING_CACHE_KEY = "anilist_trending_v3"
 TOP_AIRING_CACHE_KEY = "anilist_top_airing_v3"
 POPULAR_CACHE_KEY = "anilist_popular_v7"
 SCHEDULE_CACHE_KEY = "anilist_schedule_week_v2"
-DISCOVERY_CACHE_KEYS = (TRENDING_CACHE_KEY, TOP_AIRING_CACHE_KEY, POPULAR_CACHE_KEY, SCHEDULE_CACHE_KEY)
 MEDIA_LIST_BATCH_PAGES = 1
 MEDIA_LIST_PAGE_SIZE = 50
 MEDIA_LIST_BATCH_LIMIT = MEDIA_LIST_BATCH_PAGES * MEDIA_LIST_PAGE_SIZE
@@ -117,11 +116,6 @@ def normalize_popular_filter(value: str | None) -> tuple[str | None, str | None]
         if cleaned.casefold() == tag.casefold():
             return "tag", tag
     return "tag", cleaned
-
-
-def normalize_popular_genre(genre: str | None) -> str | None:
-    filter_type, filter_value = normalize_popular_filter(genre)
-    return filter_value if filter_type == "genre" else None
 
 
 def popular_filter_label(value: str | None) -> str | None:

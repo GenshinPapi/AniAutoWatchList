@@ -21,7 +21,6 @@ MalIdResolver = Callable[[int], int | dict[str, Any] | None]
 
 JSON_FILETYPES = (("JSON files", "*.json"), ("All files", "*.*"))
 XML_FILETYPES = (("XML files", "*.xml"), ("All files", "*.*"))
-WATCHLIST_FILETYPES = (("Watchlist files", "*.json *.xml"), ("JSON files", "*.json"), ("XML files", "*.xml"), ("All files", "*.*"))
 AUTO_BACKUP_FILENAMES: dict[WatchlistFormat, str] = {
     "json": "jsonbackup.json",
     "xml": "xmlbackup.xml",
@@ -132,28 +131,6 @@ def import_watchlist_file(
         raise WatchlistTransferError(f"import file not found: {source}")
     detected = infer_watchlist_format(source, import_format)
     return import_watchlist_text(conn, source.read_text(encoding="utf-8"), detected, mode=mode)
-
-
-def write_watchlist_file(
-    conn: sqlite3.Connection,
-    path: str | Path,
-    export_format: WatchlistFormat,
-    *,
-    mal_id_resolver: MalIdResolver | None = None,
-    skip_missing_mal_ids: bool = False,
-) -> Path:
-    target = Path(path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        export_watchlist_text(
-            conn,
-            export_format,
-            mal_id_resolver=mal_id_resolver,
-            skip_missing_mal_ids=skip_missing_mal_ids,
-        ),
-        encoding="utf-8",
-    )
-    return target
 
 
 def write_auto_backup_files(conn: sqlite3.Connection, directory: str | Path) -> dict[WatchlistFormat, Path]:

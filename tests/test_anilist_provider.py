@@ -73,7 +73,9 @@ def test_trending_query_returns_media_payloads(app_env) -> None:
             assert variables == {"page": 1, "perPage": 2}
             return {"Page": {"media": [{"id": 1}, {"id": 2}, {"id": 3}]}}
 
-    assert FakeAniListProvider().get_trending_anime(limit=2) == [{"id": 1}, {"id": 2}]
+    batch = FakeAniListProvider().get_trending_anime_batch(page_count=1, per_page=2)
+
+    assert batch["items"] == [{"id": 1}, {"id": 2}, {"id": 3}]
 
 
 def test_request_includes_anilist_http_error_body(app_env, monkeypatch) -> None:
@@ -89,7 +91,7 @@ def test_request_includes_anilist_http_error_body(app_env, monkeypatch) -> None:
     monkeypatch.setattr("ani_watchlist.providers.anilist._ANILIST_CIRCUIT_BREAKER", _AniListCircuitBreaker())
 
     with pytest.raises(RuntimeError, match="temporarily disabled"):
-        AniListProvider().get_trending_anime(limit=1)
+        AniListProvider().get_trending_anime_batch(page_count=1, per_page=1)
 
 
 def test_temporary_403_opens_anilist_circuit_breaker(app_env, monkeypatch) -> None:
@@ -113,11 +115,11 @@ def test_temporary_403_opens_anilist_circuit_breaker(app_env, monkeypatch) -> No
     provider = AniListProvider(AniListConfig(temporary_block_cooldown_seconds=300))
 
     with pytest.raises(RuntimeError, match="temporarily disabled"):
-        provider.get_trending_anime(limit=1)
+        provider.get_trending_anime_batch(page_count=1, per_page=1)
     assert breaker.remaining_seconds() == pytest.approx(300)
 
     with pytest.raises(RuntimeError, match="request skipped"):
-        provider.get_trending_anime(limit=1)
+        provider.get_trending_anime_batch(page_count=1, per_page=1)
     assert calls == 1
 
 
@@ -187,7 +189,7 @@ def test_rate_limit_response_without_retry_header_defers_requests_for_one_minute
     monkeypatch.setattr("ani_watchlist.providers.anilist._ANILIST_CIRCUIT_BREAKER", _AniListCircuitBreaker())
 
     with pytest.raises(RuntimeError, match="Too Many Requests"):
-        AniListProvider().get_trending_anime(limit=1)
+        AniListProvider().get_trending_anime_batch(page_count=1, per_page=1)
 
     assert deferred == [60.0]
 
@@ -261,7 +263,9 @@ def test_popular_query_can_filter_currently_airing(app_env) -> None:
             assert variables == {"page": 1, "perPage": 2}
             return {"Page": {"media": [{"id": 21}, {"id": 22}, {"id": 23}]}}
 
-    assert FakeAniListProvider().get_top_airing_anime(limit=2) == [{"id": 21}, {"id": 22}]
+    batch = FakeAniListProvider().get_top_airing_anime_batch(page_count=1, per_page=2)
+
+    assert batch["items"] == [{"id": 21}, {"id": 22}, {"id": 23}]
 
 
 def test_popular_query_all_time_omits_status_filter(app_env) -> None:
@@ -273,7 +277,9 @@ def test_popular_query_all_time_omits_status_filter(app_env) -> None:
             assert variables == {"page": 1, "perPage": 1}
             return {"Page": {"media": [{"id": 21}, {"id": 22}]}}
 
-    assert FakeAniListProvider().get_popular_anime(limit=1) == [{"id": 21}]
+    batch = FakeAniListProvider().get_popular_anime_batch(page_count=1, per_page=1)
+
+    assert batch["items"] == [{"id": 21}, {"id": 22}]
 
 
 def test_popular_query_can_filter_by_genre(app_env) -> None:
@@ -283,7 +289,9 @@ def test_popular_query_can_filter_by_genre(app_env) -> None:
             assert variables == {"page": 1, "perPage": 2, "genreIn": ["Action"]}
             return {"Page": {"media": [{"id": 31}, {"id": 32}, {"id": 33}]}}
 
-    assert FakeAniListProvider().get_popular_anime(limit=2, genre="Action") == [{"id": 31}, {"id": 32}]
+    batch = FakeAniListProvider().get_popular_anime_batch(page_count=1, per_page=2, genre="Action")
+
+    assert batch["items"] == [{"id": 31}, {"id": 32}, {"id": 33}]
 
 
 def test_popular_query_can_filter_by_tag(app_env) -> None:
@@ -293,10 +301,12 @@ def test_popular_query_can_filter_by_tag(app_env) -> None:
             assert variables == {"page": 1, "perPage": 2, "tagIn": ["Isekai"]}
             return {"Page": {"media": [{"id": 34}, {"id": 35}, {"id": 36}]}}
 
-    assert FakeAniListProvider().get_popular_anime(limit=2, tag="Isekai") == [{"id": 34}, {"id": 35}]
+    batch = FakeAniListProvider().get_popular_anime_batch(page_count=1, per_page=2, tag="Isekai")
+
+    assert batch["items"] == [{"id": 34}, {"id": 35}, {"id": 36}]
 
 
-def test_popular_query_pages_until_requested_limit(app_env) -> None:
+def test_search_pages_until_requested_limit(app_env) -> None:
     calls = []
 
     class FakeAniListProvider(AniListProvider):
@@ -310,9 +320,12 @@ def test_popular_query_pages_until_requested_limit(app_env) -> None:
                 }
             }
 
-    rows = FakeAniListProvider().get_popular_anime(limit=51)
+    rows = FakeAniListProvider().search_anime_media("frieren", limit=51)
 
-    assert calls == [{"page": 1, "perPage": 50}, {"page": 2, "perPage": 50}]
+    assert calls == [
+        {"page": 1, "perPage": 50, "search": "frieren"},
+        {"page": 2, "perPage": 50, "search": "frieren"},
+    ]
     assert len(rows) == 51
     assert rows[-1]["id"] == 200
 

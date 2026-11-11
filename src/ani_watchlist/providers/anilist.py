@@ -704,22 +704,6 @@ class AniListProvider:
                 results.extend(item for item in media if isinstance(item, dict))
         return results
 
-    def get_cover(self, media_id: str) -> str | None:
-        media = self.get_media(media_id)
-        cover = media.get("coverImage") or {}
-        url = cover.get("extraLarge") or cover.get("large") or cover.get("medium")
-        if not url:
-            return None
-        return self.cache_cover(str(media_id), str(url))
-
-    def get_external_links(self, media_id: str) -> list[dict[str, Any]]:
-        media = self.get_media(media_id)
-        return list(media.get("externalLinks") or [])
-
-    def get_legal_availability(self, media_id: str) -> list[dict[str, Any]]:
-        links = self.get_external_links(media_id)
-        return [link for link in links if str(link.get("type", "")).upper() == "STREAMING"]
-
     def _get_media_list(
         self,
         query: str,
@@ -770,21 +754,6 @@ class AniListProvider:
             page = next_page or current_page
             remaining_pages -= 1
         return {"items": items, "next_page": next_page}
-
-    def get_trending_anime(self, limit: int = 20) -> list[dict[str, Any]]:
-        return self._get_media_list(TRENDING_QUERY, limit)
-
-    def get_popular_anime(
-        self,
-        limit: int = 20,
-        *,
-        genre: str | None = None,
-        tag: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return self._get_media_list(POPULAR_MEDIA_QUERY, limit, variables=_popular_filter_variables(genre, tag))
-
-    def get_top_airing_anime(self, limit: int = 20) -> list[dict[str, Any]]:
-        return self._get_media_list(TOP_AIRING_QUERY, limit)
 
     def get_trending_anime_batch(
         self,

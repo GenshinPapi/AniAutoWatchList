@@ -152,11 +152,6 @@ def parse_ani_cli_upstream_commit(source: str) -> str | None:
     return match.group(1) if match else None
 
 
-def ani_cli_version_from_content_payload(payload: dict[str, Any]) -> str | None:
-    source = source_from_content_payload(payload)
-    return parse_ani_cli_version(source) if source is not None else None
-
-
 def ani_cli_values_from_content_payload(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     source = source_from_content_payload(payload)
     if source is None:
@@ -167,13 +162,6 @@ def ani_cli_values_from_content_payload(payload: dict[str, Any]) -> tuple[str | 
 def remote_version(*, timeout: int = 8) -> str | None:
     try:
         return version_from_content_payload(_request_json(GITHUB_CONTENT_INIT_URL, timeout=timeout))
-    except UpdateError:
-        return None
-
-
-def remote_ani_cli_version(*, timeout: int = 8) -> str | None:
-    try:
-        return ani_cli_version_from_content_payload(_request_json(GITHUB_CONTENT_ANI_CLI_URL, timeout=timeout))
     except UpdateError:
         return None
 

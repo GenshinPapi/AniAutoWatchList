@@ -35,6 +35,10 @@ class AppPaths:
         return Path(override).expanduser() if override else self.cache_dir / "covers"
 
     @property
+    def thumbnail_dir(self) -> Path:
+        return self.cache_dir / "thumbnails"
+
+    @property
     def log_dir(self) -> Path:
         override = os.environ.get("ANI_WATCHLIST_LOG_DIR")
         return Path(override).expanduser() if override else self.state_dir / "logs"

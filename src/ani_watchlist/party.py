@@ -728,11 +728,6 @@ def start_host_session(
     )
 
 
-def start_cloudflared_tunnel(local_url: str, *, timeout: float = 18.0) -> WatchPartyTunnel | None:
-    tunnel, _error = start_public_tunnel(local_url, timeout=timeout)
-    return tunnel
-
-
 def start_public_tunnel(local_url: str, *, timeout: float = 24.0) -> tuple[WatchPartyTunnel | None, str | None]:
     cloudflared, error = resolve_cloudflared()
     if not cloudflared:

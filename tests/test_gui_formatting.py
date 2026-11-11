@@ -18,7 +18,6 @@ from ani_watchlist.gui import (
     discovery_page_count,
     discovery_page_items,
     discovery_status_button_text,
-    discovery_title_preview,
     format_anilist_star_rating,
     idle_prompt_due,
     metadata_payload_is_adult,
@@ -85,18 +84,6 @@ def test_yview_edge_detection_allows_page_scroll_at_nested_edges() -> None:
     assert not yview_can_scroll((0.0, 0.5), -1)
     assert not yview_can_scroll((0.5, 1.0), 1)
     assert not yview_can_scroll((0.0, 1.0), 1)
-
-
-def test_discovery_title_preview_preserves_start_of_long_titles() -> None:
-    preview = discovery_title_preview(
-        "This Is an Extremely Long Anime Title That Would Otherwise Overrun the Trending Card",
-        max_lines=2,
-        line_chars=22,
-    )
-
-    assert preview.startswith("This Is an Extremely")
-    assert preview.endswith("...")
-    assert len(preview.splitlines()) == 2
 
 
 def test_watchlist_auto_refresh_is_thirty_seconds() -> None:

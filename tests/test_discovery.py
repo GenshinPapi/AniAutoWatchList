@@ -12,7 +12,6 @@ from ani_watchlist.discovery import (
     cache_fetched_today,
     load_discovery,
     normalize_popular_filter,
-    normalize_popular_genre,
     popular_filter_label,
     popular_cache_key,
     refresh_discovery,
@@ -65,15 +64,6 @@ class FakeDiscoveryProvider(AniListProvider):
             )
         return items
 
-    def get_trending_anime(self, limit: int = 20):  # noqa: ANN201
-        return self._media_items("trending", 0, limit)
-
-    def get_top_airing_anime(self, limit: int = 20):  # noqa: ANN201
-        return self._media_items("top_airing", 0, limit)
-
-    def get_popular_anime(self, limit: int = 20):  # noqa: ANN201
-        return self._media_items("popular", 0, limit)
-
     def get_trending_anime_batch(self, *, start_page: int = 1, page_count: int = 2, per_page: int = 50):  # noqa: ANN201
         start = (start_page - 1) * per_page
         count = page_count * per_page
@@ -104,7 +94,7 @@ class FakeDiscoveryProvider(AniListProvider):
                 "airingAt": start_timestamp + 3600,
                 "episode": 3,
                 "mediaId": 21,
-                "media": self.get_trending_anime(1)[0],
+                "media": self._media_items("trending", 0, 1)[0],
             }
         ]
 
@@ -207,7 +197,7 @@ def test_refresh_popular_uses_separate_cache_for_genre(app_env) -> None:
     default = refresh_popular(conn, TEST_CONFIG, force=True, provider=provider, limit=10)
     action = refresh_popular(conn, TEST_CONFIG, force=True, provider=provider, limit=10, genre="action")
 
-    assert normalize_popular_genre("action") == "Action"
+    assert normalize_popular_filter("action") == ("genre", "Action")
     assert popular_cache_key(None) == POPULAR_CACHE_KEY
     assert popular_cache_key("Action") != POPULAR_CACHE_KEY
     assert default["genre"] is None
@@ -224,7 +214,6 @@ def test_refresh_popular_can_filter_by_genre_like_tag(app_env) -> None:
 
     payload = refresh_popular(conn, TEST_CONFIG, force=True, provider=provider, limit=10, genre="isekai")
 
-    assert normalize_popular_genre("Isekai") is None
     assert normalize_popular_filter("isekai") == ("tag", "Isekai")
     assert popular_filter_label("isekai") == "Isekai"
     assert popular_cache_key("Isekai") != POPULAR_CACHE_KEY
