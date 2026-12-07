@@ -54,6 +54,10 @@ DEFAULT_MPV_EXTRA_ARGS = "--video-sync=display-resample"
 # screen shows black blocks flickering through video the player itself renders
 # correctly. mpv's own timing keeps the picture whole.
 EMBEDDED_MPV_EXTRA_ARGS = "--video-sync=audio"
+# what ani-cli and its tracking hook read to know which watchlist entry launched them
+LAUNCHED_ANIME_ENV = "ANI_WATCH_ANIME_ID"
+LAUNCHED_ALLANIME_ENV = "ANI_WATCH_ALLANIME_ID"
+LAUNCHED_TITLE_ENV = "ANI_WATCH_MEDIA_TITLE"
 # mpv only honours --wid on X11, in preference order for an embedded player
 X11_EMBED_GPU_CONTEXTS = ("x11egl", "x11vk", "x11")
 
@@ -749,6 +753,8 @@ def launch_episode(
     exit_after_play: bool = False,
     log_path: str | Path | None = None,
     extra_mpv_args: str | None = None,
+    anime_id: int | None = None,
+    media_title: str | None = None,
 ) -> LaunchResult:
     command = build_ani_cli_command(
         title,
@@ -772,8 +778,23 @@ def launch_episode(
         mpv_extra_args = DEFAULT_MPV_EXTRA_ARGS if configured_extra_args is None else configured_extra_args
     if extra_mpv_args:
         mpv_extra_args = f"{mpv_extra_args} {extra_mpv_args}".strip()
-    if mpv_ipc_path or mpv_wid or mpv_extra_args:
+    # the hook records this run against the watchlist entry that launched it, and the player shows
+    # the watchlist's title, whatever AllAnime calls the show today; both only apply to that exact
+    # AllAnime show, so a title search that lands somewhere else is still matched on its own
+    launched_show: dict[str, str] = {}
+    if allanime_id and (anime_id is not None or media_title):
+        launched_show[LAUNCHED_ALLANIME_ENV] = str(allanime_id)
+        if anime_id is not None:
+            launched_show[LAUNCHED_ANIME_ENV] = str(int(anime_id))
+        if media_title:
+            launched_show[LAUNCHED_TITLE_ENV] = str(media_title)
+    launch_names = (LAUNCHED_ANIME_ENV, LAUNCHED_ALLANIME_ENV, LAUNCHED_TITLE_ENV)
+    stale_launch = any(name in os.environ for name in launch_names)
+    if mpv_ipc_path or mpv_wid or mpv_extra_args or launched_show or stale_launch:
         env = os.environ.copy()
+        for name in launch_names:
+            env.pop(name, None)
+        env.update(launched_show)
         if mpv_ipc_path:
             env["ANI_WATCH_MPV_IPC"] = str(mpv_ipc_path)
         if mpv_wid:

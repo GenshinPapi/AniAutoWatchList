@@ -3630,6 +3630,8 @@ class WatchlistApp:
                 episode,
                 mode=launch_mode,
                 allanime_id=target.show_id if target is not None else None,
+                anime_id=int(anime["id"]),
+                media_title=title_for_message,
             )
         except LaunchError as exc:
             self.launch_label.configure(text=f"Launch failed: {exc}", fg=COLORS["danger"])
@@ -3807,6 +3809,8 @@ class WatchlistApp:
                 prefer_terminal=False,
                 detach_player=True,
                 quiet=True,
+                anime_id=int(anime["id"]),
+                media_title=title_for_message,
             )
         except LaunchError as exc:
             session.close()
@@ -3865,7 +3869,14 @@ class WatchlistApp:
         self.start_party_initial_sync(state)
         self.start_party_event_poll()
 
-    def launch_party_media(self, media: WatchPartyMedia, ipc_path: str, *, embed_wid: int | None = None) -> None:
+    def launch_party_media(
+        self,
+        media: WatchPartyMedia,
+        ipc_path: str,
+        *,
+        embed_wid: int | None = None,
+        anime_id: int | None = None,
+    ) -> None:
         launch_title = media.allanime_title or media.anime_title
         launch_episode(
             launch_title,
@@ -3877,6 +3888,9 @@ class WatchlistApp:
             prefer_terminal=False,
             detach_player=True,
             quiet=True,
+            anime_id=anime_id,
+            # everyone in the party sees the host's name for the show, not AllAnime's
+            media_title=split_display_title(media.anime_title)[0] if media.anime_title else None,
         )
 
     def playback_state_target_position(self, playback_state: dict[str, object]) -> float:
@@ -4938,7 +4952,7 @@ class WatchlistApp:
         )
         ipc_path = party_ipc_path(f"host-{self.party_host_session.room.room_id}-{next_episode}")
         try:
-            self.launch_party_media(media, ipc_path, embed_wid=self.party_embed_window_id())
+            self.launch_party_media(media, ipc_path, embed_wid=self.party_embed_window_id(), anime_id=self.selected_anime_id)
         except LaunchError as exc:
             messagebox.showwarning("ani-cli launch failed", str(exc))
             return

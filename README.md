@@ -98,6 +98,16 @@ The GUI does not need to be open for tracking to work.
 
 By default, an episode is marked watched when the player exits successfully. Playback failures are recorded but do not mark episodes watched.
 
+Tracking follows the show, not its title. AllAnime sometimes renames a show mid-season (Spare Me, Great
+Lord! Season 3 became Master's Mercy 3), and matching on the title alone would then file the episodes
+under a second, new watchlist entry. So every tracking event carries the AllAnime show id: an episode
+started from the app is recorded on the entry you pressed Continue on, and each AllAnime show is
+remembered against the entry it was tracked under, so `ani-cli` run by hand keeps finding the right
+entry after a rename too. The title only decides for a show that has never been tracked before. When
+the app upgrades its database it learns these links from your launch history. For the same reason the
+player is titled with your watchlist's name for the show when the app launches it (also for everyone in
+a watch party you host), and with AllAnime's name only when `ani-cli` is run by hand.
+
 Playback resolves stream links through hianime.at first and falls back through megaplay.buzz, zokoanime.video, anizone.to and kaa.lt until one of them serves the episode. See [Playback providers](#playback-providers).
 
 In the GUI detail page, select an episode and click **Continue** to choose **Sub** or **Dub**. The episode plays in the app's own player window (see [Player window](#player-window)); **Sub in terminal** and **Dub in terminal** keep the classic flow, which opens ani-cli and its menu in a terminal. Continue uses selected metadata to resolve the intended AllAnime show when it can do so confidently, then opens that show through ani-cli. If the metadata match is not confident enough, it falls back to the normal ani-cli title search. Dub launches use ani-cli's `--dub` option; if no dub is found for the selected episode, the GUI offers to search sub instead.
@@ -152,6 +162,12 @@ Logs:     ~/.local/state/ani-watchlist/logs/
 Auto JSON backup: <AniAutoWatchList checkout>/jsonbackup.json
 Auto XML backup:  <AniAutoWatchList checkout>/xmlbackup.xml
 ```
+
+Before an update changes the database's layout, the app saves a one-time copy of it next to the
+original, for example `watchlist.sqlite3.before-schema-4.bak`. Updates only ever add to the database,
+and an older version of the app still runs on an updated one, but if anything did go wrong you can close
+the app and copy that file back over `watchlist.sqlite3` to return to exactly the state before the
+update.
 
 The thumbnails are card-sized copies of the covers, kept so the GUI scales each cover once instead of on every launch. They are rebuilt on demand, so the folder is safe to delete.
 
@@ -371,6 +387,14 @@ They are tried in this order, and the first one that serves the episode plays it
 anidb.app, the original primary provider, was removed in November 2026 after three months offline, so
 `ANI_CLI_ANIDB` no longer does anything.
 
+hianime.at publishes no MAL or AniList ids, so it is the one provider found by name, and a name has to
+match exactly: a search result counts only when its English name, or its romaji name ignoring word
+breaks, is the one AllAnime gave. AllAnime's romaji name (the part in brackets) is tried as a second
+search, which finds shows hianime files under romaji, such as Reincarnated as a Sword Season 2. When
+neither name matches, hianime.at steps aside and megaplay.buzz finds the show by id. It used to take the
+first search hit instead, which played the wrong anime whenever the names differed: after AllAnime
+renamed Spare Me, Great Lord! Season 3 to Master's Mercy 3, it played Teasing Master Takagi-san 3.
+
 The fallbacks exist because hianime.at has had outages of its own. When a provider fails, the terminal
 prints why and retries the same title and episode on the next one:
 
@@ -387,7 +411,7 @@ The fallbacks are chosen to fail independently:
   either video host going down.
 - anizone.to and kaa.lt each have their own releases on their own CDN, so they still play when the
   whole hianime family is down at once, and either one covers the other's gaps.
-- None of them guesses the show from a loose search hit. megaplay.buzz, zokoanime.video and anizone.to
+- None of them, hianime.at included, guesses the show from a loose search hit. megaplay.buzz, zokoanime.video and anizone.to
   are addressed by the MAL and AniList ids that AllAnime records for the exact show selected in ani-cli
   (anizone.to gets its AniDB titles for those ids from ani.zip). The ids are looked up once per show and
   kept in `~/.cache/ani-watchlist/allanime-show-ids.tsv`. kaa.lt publishes no ids, so a show there only

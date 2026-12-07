@@ -77,7 +77,12 @@ def test_continue_in_terminal_keeps_the_classic_ani_cli_launch(app_env, monkeypa
 
     app.continue_selected_episode("sub", in_terminal=True)
 
-    assert launched == [((TARGET.title, "2"), {"mode": "sub", "allanime_id": "abc"})]
+    assert launched == [
+        (
+            (TARGET.title, "2"),
+            {"mode": "sub", "allanime_id": "abc", "anime_id": app.selected_anime_id, "media_title": "Overgeared"},
+        )
+    ]
     assert app.launch_label.cget("text") == "Opened Overgeared episode 2 (sub) in terminal."
 
 

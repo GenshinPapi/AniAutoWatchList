@@ -284,6 +284,10 @@ def test_play_runs_ani_cli_until_the_episode_ends_and_shows_progress(tmp_path, m
     call = rig.calls[0]
     assert (call["title"], call["episode"], call["mode"], call["allanime_id"]) == (SHOW.launch_title, "2", "sub", "abc")
     assert call["exit_after_play"] is True and call["prefer_terminal"] is False
+    # the run is tracked against this watchlist entry even if AllAnime renames the show
+    assert call["anime_id"] == SHOW.anime_id
+    # mpv shows the watchlist's name for the show, not AllAnime's
+    assert call["media_title"] == SHOW.title
     assert call["extra_mpv_args"] == "--no-terminal"
     assert Path(call["log_path"]).name == "player.log"
     assert str(call["mpv_ipc_path"]).endswith(".sock")

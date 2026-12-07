@@ -455,6 +455,8 @@ class EpisodePlayer:
                 exit_after_play=True,
                 log_path=log_path,
                 extra_mpv_args=PLAYER_MPV_EXTRA_ARGS,
+                anime_id=self.show.anime_id,
+                media_title=self.show.title,
             )
         except (LaunchError, OSError) as exc:
             session.ended = True

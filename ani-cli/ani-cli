@@ -70,8 +70,9 @@ ani_watch_ep_list_json() {
     printf "%s\n" "$1" | python3 -c 'import json, sys; print(json.dumps([line.strip() for line in sys.stdin if line.strip()]))'
 }
 
+# every event carries the AllAnime show id, so tracking survives AllAnime renaming the show
 ani_watch_playback_started() {
-    ani_watch_hook playback-started --title "$title" --source-title "$title" --episode "$ep_no"
+    ani_watch_hook playback-started --title "$title" --source-title "$title" --episode "$ep_no" --allanime-id "$id"
 }
 
 ani_watch_playback_finished() {
@@ -79,7 +80,18 @@ ani_watch_playback_finished() {
     ani_watch_started_at=$2
     ani_watch_finished_at=$(date +%s)
     ani_watch_duration=$((ani_watch_finished_at - ani_watch_started_at))
-    ani_watch_hook playback-finished --title "$title" --source-title "$title" --episode "$ep_no" --exit-code "$ani_watch_exit_code" --duration-seconds "$ani_watch_duration"
+    ani_watch_hook playback-finished --title "$title" --source-title "$title" --episode "$ep_no" --exit-code "$ani_watch_exit_code" --duration-seconds "$ani_watch_duration" --allanime-id "$id"
+}
+
+# the name players show: the watchlist's own title when the app launched this exact AllAnime show,
+# since AllAnime may call it something else (it renamed Spare Me, Great Lord! Season 3 to Master's
+# Mercy 3); AllAnime's name otherwise
+ani_watch_player_title() {
+    if [ -n "${ANI_WATCH_MEDIA_TITLE:-}" ] && [ -n "$id" ] && [ "${ANI_WATCH_ALLANIME_ID:-}" = "$id" ]; then
+        printf '%s ' "$ANI_WATCH_MEDIA_TITLE"
+    else
+        printf '%s' "$allanime_title"
+    fi
 }
 
 ani_watch_run_foreground() {
@@ -96,20 +108,21 @@ ani_watch_run_detached() {
     nohup sh -c '
         ani_watch_title=$1
         ani_watch_episode=$2
-        shift 2
+        ani_watch_allanime_id=$3
+        shift 3
         ani_watch_started_at=$(date +%s)
         if command -v ani-watch-hook >/dev/null 2>&1; then
-            ani-watch-hook playback-started --title "$ani_watch_title" --source-title "$ani_watch_title" --episode "$ani_watch_episode" >/dev/null 2>&1 || true
+            ani-watch-hook playback-started --title "$ani_watch_title" --source-title "$ani_watch_title" --episode "$ani_watch_episode" --allanime-id "$ani_watch_allanime_id" >/dev/null 2>&1 || true
         fi
         "$@"
         ani_watch_exit_code=$?
         ani_watch_finished_at=$(date +%s)
         ani_watch_duration=$((ani_watch_finished_at - ani_watch_started_at))
         if command -v ani-watch-hook >/dev/null 2>&1; then
-            ani-watch-hook playback-finished --title "$ani_watch_title" --source-title "$ani_watch_title" --episode "$ani_watch_episode" --exit-code "$ani_watch_exit_code" --duration-seconds "$ani_watch_duration" >/dev/null 2>&1 || true
+            ani-watch-hook playback-finished --title "$ani_watch_title" --source-title "$ani_watch_title" --episode "$ani_watch_episode" --exit-code "$ani_watch_exit_code" --duration-seconds "$ani_watch_duration" --allanime-id "$ani_watch_allanime_id" >/dev/null 2>&1 || true
         fi
         exit "$ani_watch_exit_code"
-    ' ani-watch-player "$title" "$ep_no" "$@" >/dev/null 2>&1 &
+    ' ani-watch-player "$title" "$ep_no" "$id" "$@" >/dev/null 2>&1 &
 }
 
 help_info() {
@@ -393,6 +406,18 @@ provider_normalize_title() {
         sed 's/([^)]*)//g;s/[^[:alnum:]]/ /g;s/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//'
 }
 
+# a romaji name with its word breaks ignored: hianime writes "Da Wang Rao Ming 3" where AllAnime has "Dawang Raoming 3"
+provider_squash_title() {
+    provider_normalize_title "$1" | tr -d ' '
+}
+
+# the romaji name AllAnime puts in the last brackets of "English (Romaji) (12 episodes)", if any
+allanime_alt_title() {
+    printf '%s' "$1" |
+        sed -E 's/[[:space:]]*\([0-9]+ episodes?\)[[:space:]]*$//' |
+        sed -nE 's/.*\(([^()]*)\)[[:space:]]*$/\1/p'
+}
+
 # turns an HLS master playlist into the "quality >url" lines select_quality expects. When the master
 # keeps its audio in separate renditions, every variant is video only; the rendition for $mode is
 # left in hls_links_audio_url so the player is not handed a silent stream.
@@ -657,32 +682,45 @@ hianime_search() {
         sed '/id="main-sidebar"/,$d' |
         tr '\n' ' ' |
         sed 's|<div class="film-detail">|\n<div class="film-detail">|g' |
-        sed -nE 's|.*<h3 class="film-name">[[:space:]]*<a href="[^"]*/([^"/]*)"[[:space:]]*title="([^"]*)".*|\1	\2|p' |
+        sed -nE 's|.*<h3 class="film-name">[[:space:]]*<a href="[^"]*/([^"/]*)"[[:space:]]*title="([^"]*)"([^>]*data-jname="([^"]*)")?.*|\1	\2	\4|p' |
         sed 's/&amp;/\&/g;s/&#0*39;/'"'"'/g;s/&quot;/"/g' |
-        awk -F '\t' 'NF >= 2 && !seen[$1]++ { print $1 "\t" $2 }'
+        awk -F '\t' 'NF >= 2 && !seen[$1]++ { print $1 "\t" $2 "\t" $3 }'
 }
 
+# hianime names shows its own way, so a result only counts when its English or romaji name is the one
+# AllAnime gave. Taking the first search hit instead plays another show whenever the names differ:
+# "Master's Mercy 3" found Teasing Master Takagi-san 3. No match fails over to the id-keyed providers.
 hianime_resolve_id() {
     _hianime_title="$1"
     [ -n "$_hianime_title" ] || return 1
 
-    _hianime_results="$(hianime_search "$_hianime_title")"
-    _hianime_status=$?
-    if [ -z "$_hianime_results" ]; then
-        [ "$_hianime_status" -eq 2 ] && return 2
-        return 1
-    fi
-
     _hianime_want="$(provider_normalize_title "$_hianime_title")"
-    _hianime_first="$(printf '%s\n' "$_hianime_results" | head -n 1 | cut -f1)"
-    while IFS="	" read -r _hianime_id _hianime_name; do
-        [ -n "$_hianime_id" ] || continue
-        _hianime_have="$(provider_normalize_title "$_hianime_name")"
-        [ "$_hianime_have" = "$_hianime_want" ] && printf '%s' "$_hianime_id" && return 0
-    done <<EOF
+    _hianime_alt="$(allanime_alt_title "$_hianime_title")"
+    _hianime_want_alt="$(provider_squash_title "$_hianime_alt")"
+    _hianime_challenged=0
+    # the English name first, then the romaji one, which finds shows hianime files under romaji
+    for _hianime_query in "$_hianime_title" "$_hianime_alt"; do
+        [ -n "$(provider_query_string "$_hianime_query")" ] || continue
+        _hianime_results="$(hianime_search "$_hianime_query")"
+        [ $? -eq 2 ] && _hianime_challenged=1
+        while IFS="	" read -r _hianime_id _hianime_name _hianime_jname; do
+            [ -n "$_hianime_id" ] || continue
+            if [ "$(provider_normalize_title "$_hianime_name")" = "$_hianime_want" ]; then
+                printf '%s' "$_hianime_id"
+                return 0
+            fi
+            [ -n "$_hianime_want_alt" ] || continue
+            if [ "$(provider_squash_title "$_hianime_name")" = "$_hianime_want_alt" ] ||
+                [ "$(provider_squash_title "$_hianime_jname")" = "$_hianime_want_alt" ]; then
+                printf '%s' "$_hianime_id"
+                return 0
+            fi
+        done <<EOF
 $_hianime_results
 EOF
-    [ -n "$_hianime_first" ] && printf '%s' "$_hianime_first"
+    done
+    [ "$_hianime_challenged" = 1 ] && return 2
+    return 1
 }
 
 # print "episode_id<TAB>episode_number" lines for a hianime show id
@@ -2214,6 +2252,7 @@ play_episode() {
     [ "$log_episode" = 1 ] && [ "$player_function" != "debug" ] && [ "$player_function" != "download" ] && command -v logger >/dev/null && logger -t ani-cli "${allanime_title}${ep_no}"
     [ "$skip_intro" = 1 ] && skip_flag="$(ani-skip -q "$mal_id" -e "$ep_no")"
     unset ipc_flag wid_flag mpv_extra_flags
+    player_title="$(ani_watch_player_title)"
     [ -n "${ANI_WATCH_MPV_IPC:-}" ] && ipc_flag="--input-ipc-server=$ANI_WATCH_MPV_IPC"
     [ -n "${ANI_WATCH_MPV_WID:-}" ] && wid_flag="--wid=$ANI_WATCH_MPV_WID"
     [ -n "${ANI_WATCH_MPV_EXTRA_ARGS:-}" ] && mpv_extra_flags="$ANI_WATCH_MPV_EXTRA_ARGS"
@@ -2228,15 +2267,15 @@ play_episode() {
             ;;
         mpv*)
             if [ "$no_detach" = 0 ]; then
-                ani_watch_run_detached $player_function $skip_flag $ipc_flag $wid_flag $mpv_extra_flags $hls_lavf_flag $stream_player_flags --force-media-title="${allanime_title}Episode ${ep_no}" "$episode" $subs_flag $refr_flag
+                ani_watch_run_detached $player_function $skip_flag $ipc_flag $wid_flag $mpv_extra_flags $hls_lavf_flag $stream_player_flags --force-media-title="${player_title}Episode ${ep_no}" "$episode" $subs_flag $refr_flag
             else
-                ani_watch_run_foreground $player_function $skip_flag $ipc_flag $wid_flag $mpv_extra_flags $hls_lavf_flag $stream_player_flags $subs_flag $refr_flag --force-media-title="${allanime_title}Episode ${ep_no}" "$episode"
+                ani_watch_run_foreground $player_function $skip_flag $ipc_flag $wid_flag $mpv_extra_flags $hls_lavf_flag $stream_player_flags $subs_flag $refr_flag --force-media-title="${player_title}Episode ${ep_no}" "$episode"
                 mpv_exitcode=$?
                 [ "$exit_after_play" = 1 ] && [ -z "$range" ] && exit "$mpv_exitcode"
             fi
             ;;
         android_mpv) ani_watch_run_detached am start --user 0 -a android.intent.action.VIEW -d "$episode" -n is.xyz.mpv/.MPVActivity ;;
-        android_vlc) ani_watch_run_detached am start --user 0 -a android.intent.action.VIEW -d "$episode" -n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity -e "title" "${allanime_title}Episode ${ep_no}" ;;
+        android_vlc) ani_watch_run_detached am start --user 0 -a android.intent.action.VIEW -d "$episode" -n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity -e "title" "${player_title}Episode ${ep_no}" ;;
         *iina*)
             [ -n "$subs_flag" ] && subs_flag="--mpv-${subs_flag#--}"
             [ -n "$refr_flag" ] && refr_flag="--mpv-${refr_flag#--}"
@@ -2244,21 +2283,21 @@ play_episode() {
             iina_stream_flags="$(printf '%s' "$stream_player_flags" | sed 's/--/--mpv-/g')"
             if pgrep -f "IINA" >/dev/null 2>&1; then
                 # omit --keep-running when an IINA instance exists to prevent hanging
-                ani_watch_run_detached $player_function --no-stdin --mpv-force-media-title="${allanime_title}Episode ${ep_no}" $subs_flag $refr_flag $hls_lavf_flag $iina_stream_flags "$episode"
+                ani_watch_run_detached $player_function --no-stdin --mpv-force-media-title="${player_title}Episode ${ep_no}" $subs_flag $refr_flag $hls_lavf_flag $iina_stream_flags "$episode"
             else
-                ani_watch_run_detached $player_function --no-stdin --keep-running --mpv-force-media-title="${allanime_title}Episode ${ep_no}" $subs_flag $refr_flag $hls_lavf_flag $iina_stream_flags "$episode"
+                ani_watch_run_detached $player_function --no-stdin --keep-running --mpv-force-media-title="${player_title}Episode ${ep_no}" $subs_flag $refr_flag $hls_lavf_flag $iina_stream_flags "$episode"
             fi
             ;;
-        flatpak_mpv) ani_watch_run_detached flatpak run io.mpv.Mpv $ipc_flag $wid_flag $mpv_extra_flags $hls_lavf_flag $stream_player_flags --force-media-title="${allanime_title}Episode ${ep_no}" "$episode" $subs_flag $refr_flag ;;
+        flatpak_mpv) ani_watch_run_detached flatpak run io.mpv.Mpv $ipc_flag $wid_flag $mpv_extra_flags $hls_lavf_flag $stream_player_flags --force-media-title="${player_title}Episode ${ep_no}" "$episode" $subs_flag $refr_flag ;;
         vlc*)
             vlc_refr="${refr_flag#--referrer=}"
             [ "$vlc_refr" = "$refr_flag" ] && vlc_refr="$allanime_refr"
             # vlc rewrites --sub-file into a local path, so an external subtitle url rides along as an MRL option
             unset vlc_subs_flag
             [ -n "$subtitle" ] && vlc_subs_flag=":input-slave=$subtitle"
-            ani_watch_run_detached $player_function --http-referrer="$vlc_refr" --play-and-exit --meta-title="${allanime_title}Episode ${ep_no}" "$episode" $vlc_subs_flag
+            ani_watch_run_detached $player_function --http-referrer="$vlc_refr" --play-and-exit --meta-title="${player_title}Episode ${ep_no}" "$episode" $vlc_subs_flag
             ;;
-        *yncpla*) ani_watch_run_detached $player_function "$episode" -- --force-media-title="${allanime_title}Episode ${ep_no}" $subs_flag $refr_flag $hls_lavf_flag $stream_player_flags ;;
+        *yncpla*) ani_watch_run_detached $player_function "$episode" -- --force-media-title="${player_title}Episode ${ep_no}" $subs_flag $refr_flag $hls_lavf_flag $stream_player_flags ;;
         download) ani_watch_run_foreground "$player_function" "$episode" "${allanime_title}Episode ${ep_no}" "$subtitle" ;;
         catt) ani_watch_run_detached catt cast "$episode" -s "$subtitle" ;;
         iSH)
@@ -2466,8 +2505,8 @@ case "$search" in
         ep_list=$(episodes_list "$id")
         [ -z "$ep_list" ] && die "No episodes found for AllAnime ID $id"
         allanime_title="$(printf "%s" "$title" | cut -d'(' -f1 | tr -d '[:punct:]')"
-        ani_watch_hook title-selected --title "$title" --source-title "$title"
-        ani_watch_hook episodes-listed --title "$title" --source-title "$title" --episodes-json "$(ani_watch_ep_list_json "$ep_list")" --source-label "$mode"
+        ani_watch_hook title-selected --title "$title" --source-title "$title" --allanime-id "$id"
+        ani_watch_hook episodes-listed --title "$title" --source-title "$title" --episodes-json "$(ani_watch_ep_list_json "$ep_list")" --source-label "$mode" --allanime-id "$id"
         [ -z "$ep_no" ] && ep_no=$(printf "%s" "$ep_list" | nth "Select episode: " "$multi_selection_flag")
         [ -z "$ep_no" ] && exit 1
         ;;
@@ -2482,8 +2521,8 @@ case "$search" in
         ep_list=$(episodes_list "$id")
         ep_no=$(printf "%s" "$anime_list" | grep "$id" | cut -f2 | sed -nE 's/.*- episode (.+)$/\1/p')
         allanime_title="$(printf "%s" "$title" | cut -d'(' -f1 | tr -d '[:punct:]')"
-        ani_watch_hook title-selected --title "$title" --source-title "$title"
-        ani_watch_hook episodes-listed --title "$title" --source-title "$title" --episodes-json "$(ani_watch_ep_list_json "$ep_list")" --source-label "$mode"
+        ani_watch_hook title-selected --title "$title" --source-title "$title" --allanime-id "$id"
+        ani_watch_hook episodes-listed --title "$title" --source-title "$title" --episodes-json "$(ani_watch_ep_list_json "$ep_list")" --source-label "$mode" --allanime-id "$id"
         ;;
     *)
         if [ "$use_external_menu" = "0" ]; then
@@ -2506,9 +2545,9 @@ case "$search" in
         title=$(printf "%s" "$result" | cut -f2)
         allanime_title="$(printf "%s" "$title" | cut -d'(' -f1 | tr -d '[:punct:]')"
         id=$(printf "%s" "$result" | cut -f1)
-        ani_watch_hook title-selected --title "$title" --source-title "$title"
+        ani_watch_hook title-selected --title "$title" --source-title "$title" --allanime-id "$id"
         ep_list=$(episodes_list "$id")
-        ani_watch_hook episodes-listed --title "$title" --source-title "$title" --episodes-json "$(ani_watch_ep_list_json "$ep_list")" --source-label "$mode"
+        ani_watch_hook episodes-listed --title "$title" --source-title "$title" --episodes-json "$(ani_watch_ep_list_json "$ep_list")" --source-label "$mode" --allanime-id "$id"
         [ -z "$ep_no" ] && ep_no=$(printf "%s" "$ep_list" | nth "Select episode: " "$multi_selection_flag")
         [ -z "$ep_no" ] && exit 1
         ;;

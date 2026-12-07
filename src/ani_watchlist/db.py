@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Iterable
@@ -7,7 +9,7 @@ from typing import Iterable
 from .paths import get_paths
 
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 
 
 MIGRATIONS: dict[int, str] = {
@@ -96,6 +98,17 @@ MIGRATIONS: dict[int, str] = {
     CREATE INDEX IF NOT EXISTS idx_episodes_watched ON episodes(watched);
     CREATE INDEX IF NOT EXISTS idx_watch_events_anime_created ON watch_events(anime_id, created_at DESC, id DESC);
     """,
+    # AllAnime renames shows ("Spare Me, Great Lord! Season 3" became "Master's Mercy 3"), so the
+    # tracking hook remembers which entry each AllAnime show belongs to instead of relying on titles
+    4: """
+    CREATE TABLE IF NOT EXISTS allanime_links (
+        allanime_id TEXT PRIMARY KEY,
+        anime_id INTEGER NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_allanime_links_anime ON allanime_links(anime_id);
+    """,
 }
 
 
@@ -115,15 +128,110 @@ def _applied_versions(conn: sqlite3.Connection) -> set[int]:
     return {int(row["version"]) for row in conn.execute("SELECT version FROM schema_migrations")}
 
 
+def _backfill_allanime_links(conn: sqlite3.Connection) -> None:
+    """Link every AllAnime show the app has launched to the entry its history is recorded on.
+
+    Each launch event holds ani-cli's argv with --allanime-id, and the title-selected event that
+    the same ani-cli run recorded next names the entry it was tracked under. The latest run wins.
+    """
+    rows = conn.execute(
+        """
+        SELECT id, event_type, anime_id, payload_json, created_at FROM watch_events
+        WHERE event_type IN ('launch', 'title_selected')
+        ORDER BY id
+        """
+    ).fetchall()
+    # history written by other tools may name entries that no longer exist; linking those would
+    # break the foreign key and stop the upgrade, so they are skipped
+    existing = {int(row["id"]) for row in conn.execute("SELECT id FROM anime")}
+    links: dict[str, tuple[int, str]] = {}
+    for index, row in enumerate(rows):
+        if row["event_type"] != "launch":
+            continue
+        try:
+            argv = json.loads(row["payload_json"]).get("argv") or []
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if not isinstance(argv, list) or "--allanime-id" not in argv[:-1] or not argv:
+            continue
+        allanime_id = str(argv[argv.index("--allanime-id") + 1]).strip()
+        title = str(argv[-1]).replace("+", " ")
+        if not allanime_id or title.startswith("-"):
+            continue
+        # other ani-cli runs can interleave their events, so only the matching title counts
+        for following in rows[index + 1 : index + 6]:
+            if following["event_type"] != "title_selected" or following["anime_id"] is None:
+                continue
+            try:
+                selected_title = json.loads(following["payload_json"]).get("title")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if selected_title == title:
+                if int(following["anime_id"]) in existing:
+                    links[allanime_id] = (int(following["anime_id"]), str(following["created_at"]))
+                break
+    conn.executemany(
+        "INSERT OR REPLACE INTO allanime_links(allanime_id, anime_id, updated_at) VALUES (?, ?, ?)",
+        [(allanime_id, anime_id, updated_at) for allanime_id, (anime_id, updated_at) in links.items()],
+    )
+
+
+# work that SQL alone cannot do, run once right after its migration
+POST_MIGRATION = {4: _backfill_allanime_links}
+
+
+def snapshot_path(db_file: str | Path, version: int) -> Path:
+    return Path(f"{db_file}.before-schema-{version}.bak")
+
+
+def _snapshot_before_migration(conn: sqlite3.Connection, version: int) -> None:
+    """Copy an existing watchlist aside, once, before an upgrade changes its schema."""
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_file = row["file"] if row is not None else ""
+    if not db_file:
+        return
+    target = snapshot_path(db_file, version)
+    if target.exists():
+        return
+    partial = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        copy = sqlite3.connect(partial)
+        try:
+            conn.backup(copy)
+        finally:
+            copy.close()
+        try:
+            # a hard link never replaces a file, so a snapshot another process made first is kept
+            os.link(partial, target)
+        except FileExistsError:
+            pass
+        except OSError:
+            if not target.exists():
+                os.replace(partial, target)
+    except (OSError, sqlite3.Error):
+        # the snapshot is a safety net; the upgrade itself only adds to the database
+        pass
+    finally:
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     applied = _applied_versions(conn)
-    for version in sorted(MIGRATIONS):
-        if version in applied:
-            continue
+    pending = [version for version in sorted(MIGRATIONS) if version not in applied]
+    if pending and applied:
+        _snapshot_before_migration(conn, pending[-1])
+    for version in pending:
         with conn:
             conn.executescript(MIGRATIONS[version])
+            if version in POST_MIGRATION:
+                POST_MIGRATION[version](conn)
+            # every migration is safe to repeat, so two processes upgrading at once (the app
+            # restarting while an episode's hook runs) both finish instead of one crashing
             conn.execute(
-                "INSERT INTO schema_migrations(version, applied_at) VALUES (?, datetime('now'))",
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, datetime('now'))",
                 (version,),
             )
 

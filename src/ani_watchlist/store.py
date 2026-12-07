@@ -201,6 +201,35 @@ def get_anime_by_anilist_id(conn: sqlite3.Connection, anilist_id: str | int | No
     return conn.execute("SELECT * FROM anime WHERE anilist_id = ? ORDER BY id LIMIT 1", (media_id,)).fetchone()
 
 
+def anime_for_allanime_id(conn: sqlite3.Connection, allanime_id: str | None) -> sqlite3.Row | None:
+    """The entry an AllAnime show was last tracked under, whatever AllAnime calls the show now."""
+    allanime_id = str(allanime_id or "").strip()
+    if not allanime_id:
+        return None
+    return conn.execute(
+        """
+        SELECT anime.* FROM allanime_links
+        JOIN anime ON anime.id = allanime_links.anime_id
+        WHERE allanime_links.allanime_id = ?
+        """,
+        (allanime_id,),
+    ).fetchone()
+
+
+def link_allanime_id(conn: sqlite3.Connection, allanime_id: str | None, anime_id: int) -> None:
+    allanime_id = str(allanime_id or "").strip()
+    if not allanime_id:
+        return
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO allanime_links(allanime_id, anime_id, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(allanime_id) DO UPDATE SET anime_id = excluded.anime_id, updated_at = excluded.updated_at
+            """,
+            (allanime_id, int(anime_id), now_iso()),
+        )
+
+
 def watchlist_anilist_ids(conn: sqlite3.Connection) -> set[int]:
     return {int(row[0]) for row in conn.execute("SELECT anilist_id FROM anime WHERE anilist_id IS NOT NULL")}
 
@@ -810,6 +839,8 @@ def merge_anime(conn: sqlite3.Connection, target_id: int, source_id: int) -> dic
                 (target_id, new_episode_id, source_id, old_episode_id),
             )
         conn.execute("UPDATE watch_events SET anime_id = ? WHERE anime_id = ?", (target_id, source_id))
+        # the AllAnime shows tracked under the merged entry belong to the one that stays
+        conn.execute("UPDATE allanime_links SET anime_id = ? WHERE anime_id = ?", (target_id, source_id))
         conn.execute("DELETE FROM anime WHERE id = ?", (source_id,))
 
         count = conn.execute("SELECT COUNT(*) AS count FROM episodes WHERE anime_id = ?", (target_id,)).fetchone()[

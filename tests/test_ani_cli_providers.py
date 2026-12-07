@@ -1420,3 +1420,203 @@ download_multi_audio 'https://hls.example/p/abc/master.m3u8' './Overgeared Episo
     assert args[args.index("--referer") + 1] == "https://zoko.example/"
     assert "https://hls.example/p/abc/master.m3u8" in args
     assert args[args.index("-o") + 1] == "./Overgeared Episode 2.mp4"
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_every_tracking_event_carries_the_allanime_show_id(ani_cli_functions: Path, tmp_path: Path) -> None:
+    calls = tmp_path / "hook-calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    hook = bin_dir / "ani-watch-hook"
+    hook.write_text(f'#!/bin/sh\nprintf "%s|" "$@" >>"{calls}"\nprintf "\\n" >>"{calls}"\n', encoding="utf-8")
+    hook.chmod(0o755)
+    script = f"""
+PATH="{bin_dir}:$PATH"
+title="Master's Mercy 3 (Dawang Raoming 3) (12 episodes)"
+ep_no=12
+id=SB3Ehb3gAxGYHYJ2n
+ani_watch_run_foreground true
+ani_watch_run_detached true
+i=0
+while [ "$(wc -l <"{calls}")" -lt 4 ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+"""
+    run_function(ani_cli_functions, script)
+
+    lines = calls.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 4
+    for line in lines:
+        args = line.split("|")
+        assert args[args.index("--allanime-id") + 1] == "SB3Ehb3gAxGYHYJ2n"
+        assert args[args.index("--title") + 1] == "Master's Mercy 3 (Dawang Raoming 3) (12 episodes)"
+        assert args[args.index("--episode") + 1] == "12"
+
+
+def test_title_and_episode_list_events_carry_the_allanime_show_id() -> None:
+    source = ani_cli_source()
+    for event in ("title-selected", "episodes-listed"):
+        calls = [line for line in source.splitlines() if f"ani_watch_hook {event} " in line]
+        # one per way ani-cli picks a show: --allanime-id, history and search
+        assert len(calls) == 3
+        assert all('--allanime-id "$id"' in line for line in calls)
+
+
+def hianime_result(slug: str, title: str, jname: str) -> str:
+    """One search result as hianime.at renders it."""
+    return f"""
+    <div class="flw-item flw-item-big">
+    <div class="film-detail">
+        <h3 class="film-name">
+            <a href="https://hianime.fm/{slug}"
+                title="{title}"
+                class="dynamic-name"
+                data-jname="{jname}">
+                {title}
+            </a>
+        </h3>
+    </div>
+    </div>"""
+
+
+HIANIME_PAGES = {
+    "Master+s+Mercy+3": [
+        ("teasing-master-takagi-san-3-2030", "Teasing Master Takagi-san 3", "Karakai Jouzu no Takagi-san 3"),
+        ("senran-kagura-shinovi-master-1442", "Senran Kagura: Shinovi Master", "Senran Kagura: Shinovi Master"),
+    ],
+    "Dawang+Raoming+3": [
+        ("the-rising-of-the-shield-hero-season-3-883", "The Rising of the Shield Hero Season 3", "Tate no Yuusha no Nariagari Season 3"),
+    ],
+    "Spare+Me+Great+Lord": [
+        ("spare-me-great-lord-season-3-10532", "Spare Me, Great Lord! Season 3", "Da Wang Rao Ming 3"),
+    ],
+    "Reincarnated+as+a+Sword+Season+2": [
+        ("reincarnated-as-a-sword-1572", "Reincarnated as a Sword", "Tensei shitara Ken Deshita"),
+    ],
+    "Tensei+Shitara+Ken+Deshita+2nd+Season": [
+        ("tensei-shitara-ken-deshita-2nd-7219", "Tensei Shitara Ken Deshita 2nd Season", "Tensei Shitara Ken Deshita 2nd Season"),
+    ],
+    "Chainsmoker+Cat": [
+        ("chainsmoker-cat-121", "Chain-Smoking Cat", "Yani Neko"),
+        ("smoking-cat-ova-9", "Smoking Cat", "Tabako Neko"),
+    ],
+    "Overgeared": [
+        ("overgeared-fan-edit-1", "Overgeared Recap", "Tempal Recap"),
+        ("overgeared-10469", "Overgeared", "Tempal: Item no Chikara"),
+    ],
+}
+
+
+def hianime_resolve(functions: Path, tmp_path: Path, title: str) -> tuple[str, int]:
+    """hianime_resolve_id against canned search pages, keyed by the query ani-cli sends."""
+    pages = tmp_path / "pages"
+    pages.mkdir(exist_ok=True)
+    for query, results in HIANIME_PAGES.items():
+        body = "".join(hianime_result(*result) for result in results)
+        (pages / query).write_text(f"<html><body>{body}<div id=\"main-sidebar\">{hianime_result('top-10-1', 'Sidebar Pick', 'Sidebar Pick')}</div></body></html>", encoding="utf-8")
+    script = f"""
+. {functions}
+hianime_base=https://hianime.test
+hianime_curl() {{ cat "{pages}/${{1##*keyword=}}" 2>/dev/null; }}
+hianime_resolve_id "$1"
+printf '|%s' "$?"
+"""
+    result = subprocess.run(["sh", "-c", script, "sh", title], capture_output=True, text=True, timeout=60)
+    show, _, status = result.stdout.rpartition("|")
+    return show, int(status)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_hianime_never_plays_the_first_search_hit_when_no_name_matches(ani_cli_functions: Path, tmp_path: Path) -> None:
+    # AllAnime renamed Spare Me, Great Lord! Season 3; hianime has no "Master's Mercy 3" and its
+    # romaji spelling differs, so neither search names the show and ani-cli must fail over instead
+    # of playing Teasing Master Takagi-san 3
+    assert hianime_resolve(ani_cli_functions, tmp_path, "Master's Mercy 3 (Dawang Raoming 3) (12 episodes)") == ("", 1)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_hianime_finds_a_season_filed_under_its_romaji_name(ani_cli_functions: Path, tmp_path: Path) -> None:
+    # the English search's first hit is season 1
+    show, status = hianime_resolve(
+        ani_cli_functions, tmp_path, "Reincarnated as a Sword Season 2 (Tensei Shitara Ken Deshita 2nd Season) (8 episodes)"
+    )
+    assert (show, status) == ("tensei-shitara-ken-deshita-2nd-7219", 0)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_hianime_matches_a_romaji_name_whatever_its_word_breaks(ani_cli_functions: Path, tmp_path: Path) -> None:
+    assert hianime_resolve(ani_cli_functions, tmp_path, "Chainsmoker Cat (Yani Neko) (10 episodes)") == ("chainsmoker-cat-121", 0)
+    # hianime's "Da Wang Rao Ming 3" is AllAnime's "Dawang Raoming 3"
+    assert hianime_resolve(ani_cli_functions, tmp_path, "Spare Me, Great Lord (Dawang Raoming 3)") == ("spare-me-great-lord-season-3-10532", 0)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_hianime_picks_the_exact_title_even_when_it_is_not_first(ani_cli_functions: Path, tmp_path: Path) -> None:
+    assert hianime_resolve(ani_cli_functions, tmp_path, "Overgeared (Tempal: Item no Chikara) (11 episodes)") == ("overgeared-10469", 0)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_allanime_alt_title_reads_the_romaji_brackets(ani_cli_functions: Path) -> None:
+    script = """
+for title in "Master's Mercy 3 (Dawang Raoming 3) (12 episodes)" "Overgeared (Tempal: Item no Chikara)" "Solo Leveling" "False Memory (2026) (Jiyi Guanli Ju (2026))"; do
+    printf '%s|' "$(allanime_alt_title "$title")"
+done
+"""
+    assert run_function(ani_cli_functions, script) == "Dawang Raoming 3|Tempal: Item no Chikara|||"
+
+
+def player_title_run(functions: Path, tmp_path: Path, env: str) -> list[str]:
+    """play_episode with a stand-in mpv that records the arguments ani-cli hands it."""
+    args_file = tmp_path / "player-args"
+    histfile = tmp_path / "ani-hsts"
+    histfile.write_text("", encoding="utf-8")
+    script = f"""
+. {functions}
+mpvstub() {{ printf '%s\\n' "$@" >"{args_file}"; }}
+histfile="{histfile}"
+ANI_WATCH_DISABLE=1
+player_function=mpvstub
+no_detach=1
+exit_after_play=0
+log_episode=0
+skip_intro=0
+hls_fix_enabled=0
+id=SB3Ehb3gAxGYHYJ2n
+title="Master's Mercy 3 (Dawang Raoming 3) (12 episodes)"
+allanime_title="$(printf "%s" "$title" | cut -d'(' -f1 | tr -d '[:punct:]')"
+ep_no=12
+episode="https://cdn.example/spare-me-3-12.mp4"
+{env}
+play_episode
+"""
+    # play_episode's last line is `[ "$use_external_menu" = "2" ] && wait`, so its status means nothing here
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60)
+    assert args_file.exists(), result.stderr
+    return args_file.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_the_player_shows_the_watchlist_title_for_the_show_the_app_launched(ani_cli_functions: Path, tmp_path: Path) -> None:
+    args = player_title_run(
+        ani_cli_functions,
+        tmp_path,
+        "export ANI_WATCH_ALLANIME_ID=SB3Ehb3gAxGYHYJ2n ANI_WATCH_MEDIA_TITLE=\"Spare Me, Great Lord! Season 3\"",
+    )
+    assert "--force-media-title=Spare Me, Great Lord! Season 3 Episode 12" in args
+    assert args[-1] == "https://cdn.example/spare-me-3-12.mp4"
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_the_player_keeps_allanimes_title_otherwise(ani_cli_functions: Path, tmp_path: Path) -> None:
+    # run by hand, nothing from the app
+    assert "--force-media-title=Masters Mercy 3 Episode 12" in player_title_run(ani_cli_functions, tmp_path, "")
+    # the app's title belongs to another show than the one playing
+    other = "export ANI_WATCH_ALLANIME_ID=anotherShow ANI_WATCH_MEDIA_TITLE=\"Spare Me, Great Lord! Season 3\""
+    assert "--force-media-title=Masters Mercy 3 Episode 12" in player_title_run(ani_cli_functions, tmp_path, other)
+
+
+def test_every_player_is_given_the_same_title() -> None:
+    source = ani_cli_source()
+    body = source.split("play_episode() {", 1)[1].split("\n}\n", 1)[0]
+    for flag in ("--force-media-title=", "--mpv-force-media-title=", "--meta-title=", '-e "title" '):
+        for line in (line for line in body.splitlines() if flag in line):
+            assert '"${player_title}Episode ${ep_no}"' in line, line
+    assert body.count("${allanime_title}Episode") == 1  # the download file name only
