@@ -433,6 +433,12 @@ iSH `vlc://` handler cannot play from it. Most titles offer 360p, 720p and 1080p
 at a single resolution, in which case `-q` falls back to best. The referer and subtitle track of
 whichever provider served the episode are kept when you pick `change_quality` from the playback menu.
 
+megaplay.buzz also ships subtitles as separate WebVTT files, on their own rotating hosts
+(`*.mysubsplay.com`) rather than the video's. The player is handed that link after a quick check that
+it answers with a subtitle file; a copy on the video host is used only if the subtitle host does not
+answer. That video host no longer carries copies at all, so sending the player there, as earlier
+versions did, played every megaplay.buzz episode without subtitles.
+
 ### Stream health check
 
 A provider can hand out a stream whose video host is dead or refuses the player, which would otherwise

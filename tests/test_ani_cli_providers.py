@@ -632,6 +632,13 @@ megaplay_curl() {{
         *) return 1 ;;
     esac
 }}
+# the subtitle hosts as they behave now: the rotating subtitle host serves the file, the video host does not
+stream_check_get() {{
+    case "$1" in
+        https://slow.example/*) printf 'WEBVTT\\n' >"$4"; printf 206 ;;
+        *) printf 404 ;;
+    esac
+}}
 megaplay_select_episode_url
 printf '%s\\n%s\\n%s\\n%s\\n' "$episode" "$refr_flag" "$subs_flag" "$stream_player_flags"
 """
@@ -661,8 +668,8 @@ def test_megaplay_resolves_a_mal_id_to_a_referred_variant_with_subtitles(ani_cli
     assert result.stdout.splitlines() == [
         "https://fetch.example/anime/aa/cc/index-f1-v1-a1.m3u8",
         "--referrer=https://megaplay.example/",
-        # the subtitle is fetched from the playlist's host rather than a slow rotating one
-        "--sub-file=https://fetch.example/anime/aa/bb/subtitles/eng-2.vtt",
+        # megaplay's own subtitle link: the playlist's host no longer carries a copy
+        "--sub-file=https://slow.example/anime/aa/bb/subtitles/eng-2.vtt",
         "--demuxer-lavf-o-append=extension_picky=0 --cache-secs=120",
     ]
     assert requests.read_text().splitlines()[0] == "https://megaplay.example/stream/mal/52991/5/sub"
@@ -1620,3 +1627,65 @@ def test_every_player_is_given_the_same_title() -> None:
         for line in (line for line in body.splitlines() if flag in line):
             assert '"${player_title}Episode ${ep_no}"' in line, line
     assert body.count("${allanime_title}Episode") == 1  # the download file name only
+
+
+VTT_BYTES = b"WEBVTT\n\n00:34.670 --> 00:36.720\nThunder\n"
+SUBTITLE_PATH = "/anime/8c6594d2/a0ce6723/subtitles/track_0_English_eng.vtt"
+
+
+@pytest.fixture
+def video_server():
+    """A second host, standing in for the video host that megaplay's playlists live on."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+    server.routes = {}
+    server.seen = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def megaplay_subtitle(functions: Path, subtitle_url: str, playlist_url: str) -> str:
+    script = f"megaplay_base=https://megaplay.buzz\nmegaplay_reachable_subtitle '{subtitle_url}' '{playlist_url}'"
+    return run_function(functions, script)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_megaplay_keeps_its_own_subtitle_link(ani_cli_functions: Path, stream_server, video_server) -> None:
+    stream_server.routes[SUBTITLE_PATH] = (200, VTT_BYTES)
+    # the video host has no copy, as is now the case for every show
+    original = server_url(stream_server, SUBTITLE_PATH)
+
+    assert megaplay_subtitle(ani_cli_functions, original, server_url(video_server, "/anime/8c6594d2/index-f1.m3u8")) == original
+    # asked the way mpv will ask: with the player's referer
+    assert stream_server.seen[0]["referer"] == "https://megaplay.buzz/"
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_megaplay_falls_back_to_the_video_hosts_copy(ani_cli_functions: Path, stream_server, video_server) -> None:
+    video_server.routes[SUBTITLE_PATH] = (200, VTT_BYTES)
+    original = server_url(stream_server, SUBTITLE_PATH)
+
+    chosen = megaplay_subtitle(ani_cli_functions, original, server_url(video_server, "/anime/8c6594d2/index-f1.m3u8"))
+
+    assert chosen == server_url(video_server, SUBTITLE_PATH)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_megaplay_does_not_mistake_an_error_page_for_subtitles(ani_cli_functions: Path, stream_server, video_server) -> None:
+    stream_server.routes[SUBTITLE_PATH] = (200, b"<!doctype html><html>gone</html>")
+    video_server.routes[SUBTITLE_PATH] = (200, VTT_BYTES)
+
+    chosen = megaplay_subtitle(
+        ani_cli_functions, server_url(stream_server, SUBTITLE_PATH), server_url(video_server, "/anime/8c6594d2/index-f1.m3u8")
+    )
+
+    assert chosen == server_url(video_server, SUBTITLE_PATH)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="POSIX shell not available")
+def test_megaplay_keeps_its_link_when_neither_host_answers(ani_cli_functions: Path, stream_server, video_server) -> None:
+    original = server_url(stream_server, SUBTITLE_PATH)
+
+    assert megaplay_subtitle(ani_cli_functions, original, server_url(video_server, "/anime/8c6594d2/index-f1.m3u8")) == original

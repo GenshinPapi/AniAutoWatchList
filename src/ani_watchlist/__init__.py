@@ -1,3 +1,3 @@
 """Local watchlist and tracking integration for ani-cli."""
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"

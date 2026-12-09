@@ -1023,6 +1023,34 @@ print(subtitle)
 ' 2>/dev/null
 }
 
+# The subtitle link $1 megaplay gave, or the same file on the playlist $2's host if only that one answers.
+# The subtitle files live on their own rotating hosts (hc6kp.mysubsplay.com and the like); the video
+# host used to carry copies, but now answers 404 for every show, which left every megaplay episode
+# without subtitles. Each candidate is asked for its first bytes the way the player will ask.
+megaplay_reachable_subtitle() {
+    _megaplay_vtt_check="$(mktemp)"
+    _megaplay_video_host="$(printf '%s' "$2" | sed -nE 's|^(https?://[^/]+)/.*|\1|p')"
+    _megaplay_vtt_copy=""
+    case "$1" in
+        http*://*/anime/*) [ -n "$_megaplay_video_host" ] && _megaplay_vtt_copy="${_megaplay_video_host}/anime/${1#*/anime/}" ;;
+    esac
+    for _megaplay_vtt in "$1" "$_megaplay_vtt_copy"; do
+        [ -n "$_megaplay_vtt" ] || continue
+        case "$(stream_check_get "$_megaplay_vtt" "${megaplay_base}/" 0-63 "$_megaplay_vtt_check")" in
+            200 | 206)
+                if grep -q 'WEBVTT' "$_megaplay_vtt_check"; then
+                    rm -f "$_megaplay_vtt_check"
+                    printf '%s' "$_megaplay_vtt"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    rm -f "$_megaplay_vtt_check"
+    # neither answered just now; the link megaplay gave is still the one most likely to work later
+    printf '%s' "$1"
+}
+
 # resolve $ep_no of the selected show on megaplay.buzz, print its quality links and set megaplay_sub_link
 megaplay_fetch_episode_links() {
     if ! allanime_show_ids; then
@@ -1099,11 +1127,7 @@ megaplay_fetch_episode_links() {
         return 1
     fi
 
-    # subtitle hosts rotate and some crawl; every host serves the same files, so ask the playlist's host
-    _megaplay_host="$(printf '%s' "$_megaplay_master" | sed -nE 's|^(https?://[^/]+)/.*|\1|p')"
-    case "$megaplay_sub_link" in
-        http*://*/anime/*) [ -n "$_megaplay_host" ] && megaplay_sub_link="${_megaplay_host}/anime/${megaplay_sub_link#*/anime/}" ;;
-    esac
+    [ -n "$megaplay_sub_link" ] && megaplay_sub_link="$(megaplay_reachable_subtitle "$megaplay_sub_link" "$_megaplay_master")"
 
     _megaplay_playlist="$(megaplay_curl "$_megaplay_master" -A "$megaplay_agent" -H "Referer: ${megaplay_base}/" --max-time 15)"
     if ! printf '%s' "$_megaplay_playlist" | grep -q "EXTM3U"; then
